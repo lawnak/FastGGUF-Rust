@@ -29,6 +29,10 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 /// RoPE on the first n_rot dims of each head of x (length = heads × head_dim)
 ///   neox: halves (Gemma/Qwen), otherwise adjacent pairs (Llama/Mistral)
 ///   freq_scale: linear position scaling (1/factor) — large Gemma 3 models use it on global layers
