@@ -1,5 +1,5 @@
 // `fastgguf selftest`: every kernel against an independent float reference, the AVX2
-// kernels against the portable ones, the repacked layout, the sampler, RoPE and TurboQuant.
+// kernels against the portable ones, the repacked layout, fp8, the sampler, RoPE and TurboQuant.
 
 use crate::gguf::Tensor;
 use crate::matvec::{act_kind, dot_row, matvec, Act, QAct};
@@ -339,6 +339,18 @@ pub fn cmd_selftest() -> i32 {
         .count();
     let rt = (0..=u16::MAX).filter(|&h| fp16(h).is_finite() && f32_to_fp16(fp16(h)) != h).count();
     report("fp16 table", bad == 0 && rt == 0, format!("{bad} mismatches, {rt} round-trip errors"), &mut fails);
+
+    // fp8 E4M3 (qwen4exp's per-layer table): all 256 values against the textbook formula
+    let bad = (0..=255u8)
+        .filter(|&x| {
+            let (e, m) = (((x >> 3) & 15) as i32, (x & 7) as f32);
+            let mag = if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+            let want = if x & 0x7f == 0x7f { f32::NAN } else if x & 0x80 != 0 { -mag } else { mag };
+            let got = f8_e4m3(x);
+            !(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()))
+        })
+        .count();
+    report("fp8 e4m3", bad == 0 && f8_e4m3(0x7e) == 448.0, format!("{bad} mismatches"), &mut fails);
 
     test_kernels(&mut rng, &mut fails);
     test_repack(&mut rng, &mut fails);

@@ -16,6 +16,7 @@ pub const T_Q6_K: u32 = 14;
 pub const T_IQ4_NL: u32 = 20;
 pub const T_IQ4_XS: u32 = 23;
 pub const T_BF16: u32 = 30;
+pub const T_F8_E4M3: u32 = 43; // read as rows only (the qwen4exp n-gram embedding table)
 
 pub fn type_name(t: u32) -> String {
     match t {
@@ -34,6 +35,7 @@ pub fn type_name(t: u32) -> String {
         T_Q6_K => "Q6_K",
         T_IQ4_NL => "IQ4_NL",
         T_IQ4_XS => "IQ4_XS",
+        T_F8_E4M3 => "F8_E4M3",
         _ => return format!("TYPE_{t}"),
     }
     .to_string()
@@ -44,6 +46,7 @@ pub fn block_size(t: u32) -> Option<(u64, u64)> {
     Some(match t {
         T_F32 => (1, 4),
         T_F16 | T_BF16 => (1, 2),
+        T_F8_E4M3 => (1, 1),
         T_Q4_0 => (32, 18),
         T_Q4_1 => (32, 20),
         T_Q5_0 => (32, 22),
@@ -128,6 +131,17 @@ pub fn fp16(h: u16) -> f32 {
 }
 
 #[inline(always)]
+/// OCP FP8 E4M3 (as ggml_f8_e4m3_to_fp32): 0x7F / 0xFF are NaN, exponent 0 is subnormal
+pub fn f8_e4m3(x: u8) -> f32 {
+    let ax = x & 0x7f;
+    if ax == 0x7f {
+        return f32::NAN;
+    }
+    let (e, m) = ((ax >> 3) as u32, (ax & 7) as u32);
+    let v = if e == 0 { m as f32 / 512.0 } else { f32::from_bits(((e + 120) << 23) | (m << 20)) };
+    f32::from_bits(v.to_bits() | ((x as u32 & 0x80) << 24))
+}
+
 pub fn bf16(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
@@ -246,6 +260,11 @@ pub fn dequantize_row(typ: u32, raw: &[u8], out: &mut [f32]) -> bool {
         T_BF16 => {
             for (i, o) in out.iter_mut().enumerate() {
                 *o = bf16(rd_u16(raw, i * 2));
+            }
+        }
+        T_F8_E4M3 => {
+            for (o, &b) in out.iter_mut().zip(raw) {
+                *o = f8_e4m3(b);
             }
         }
         T_Q4_0 | T_Q4_1 | T_IQ4_NL => {

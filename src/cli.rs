@@ -181,7 +181,7 @@ pub fn cmd_inspect(path: &Path) -> Result<(), String> {
     println!("\ntensor types:");
     for (t, &c) in counts.iter().enumerate() {
         if c > 0 {
-            println!("  {:<6} {}", type_name(t as u32), c);
+            println!("  {:<7} {}", type_name(t as u32), c);
         }
     }
     println!("\nfirst tensors:");
@@ -226,6 +226,7 @@ pub fn cmd_dump(path: &Path) -> Result<(), String> {
             KvVal::Str(s) => format!("{} = {}\n", kv.key, s),
             KvVal::Num(n) => format!("{} = {}\n", kv.key, fmt_g(*n)),
             KvVal::IntArr(a) => format!("{} = [{} ints]\n", kv.key, a.len()),
+            KvVal::U64Arr(a) => format!("{} = [{} ints]\n", kv.key, a.len()),
             KvVal::StrArr(a) => format!("{} = [{} strings]\n", kv.key, a.len()),
         };
         let _ = out.write_all(line.as_bytes());

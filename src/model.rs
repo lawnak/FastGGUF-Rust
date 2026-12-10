@@ -1,5 +1,6 @@
 // The model: config + weights + KV cache + buffers, and the forward pass.
-// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen2moe / qwen3 / qwen3moe / llama (includes Mistral).
+// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen2moe / qwen3 / qwen3moe / llama (includes Mistral);
+// qwen4exp is in qwen4exp.rs.
 
 use crate::batch;
 use crate::gguf::{Gguf, KvVal, Tensor};
@@ -7,6 +8,7 @@ use crate::gpu;
 use crate::matvec::{act_kind, axpy, dot_f32, dot_row, matvec, QAct};
 use crate::ops::{self, kvq};
 use crate::quant::*;
+use crate::qwen4exp::Qwen4Exp;
 use crate::repack;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -54,11 +56,11 @@ pub struct Layer {
 
 /// a gate/up → activation → down FFN: tensor indices and the hidden size
 #[derive(Clone, Copy)]
-struct Ffn {
-    gate: usize,
-    up: usize,
-    down: usize,
-    ff: usize,
+pub(crate) struct Ffn {
+    pub gate: usize,
+    pub up: usize,
+    pub down: usize,
+    pub ff: usize,
 }
 
 /// qwen2moe shared expert: a dense SiLU FFN on every token, added to the routed experts' output
@@ -141,10 +143,40 @@ pub struct Model {
     moe_h: Vec<f32>,
     sh_out: Vec<f32>,
     bb: Option<Box<BatchBufs>>,
+    q4: Option<Box<Qwen4Exp>>, // qwen4exp runs its own forward pass
 }
 
 thread_local! {
     static SCORES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Q4_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
+fn repack_tensors(g: &mut Gguf, mut ids: Vec<usize>) {
+    if env_is("FASTGGUF_REPACK", "0") {
+        return;
+    }
+    let t0 = Instant::now();
+    ids.sort_unstable();
+    ids.dedup();
+    let (mut bytes, mut n) = (0usize, 0usize);
+    for id in ids {
+        let t = &mut g.tensors[id];
+        if t.n_dims != 2 || t.rp.is_some() || t.gpu.is_some() {
+            continue;
+        }
+        if let Some(rp) = repack::repack(t.typ, t.data, t.cols(), t.rows()) {
+            bytes += rp.bytes();
+            n += 1;
+            t.rp = Some(rp);
+        }
+    }
+    if n > 0 {
+        println!(
+            "[repack] {n} Q4_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
+            bytes as f64 / 1048576.0,
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
 
 fn env_is(name: &str, val: &str) -> bool {
@@ -154,6 +186,9 @@ fn env_is(name: &str, val: &str) -> bool {
 impl Model {
     pub fn load(g: Gguf, n_ctx: usize) -> Result<Model, String> {
         let arch = g.str("general.architecture").ok_or("no architecture")?.to_string();
+        if arch == "qwen4exp" {
+            return Model::load_qwen4exp(g, arch, n_ctx);
+        }
         let key = |s: &str| format!("{arch}.{s}");
 
         let is_gemma = arch.starts_with("gemma");
@@ -549,6 +584,7 @@ impl Model {
             moe_h: vec![0.0; n_expert_used * ff_exp],
             sh_out: vec![0.0; n_embd],
             bb: None,
+            q4: None,
             layers,
             g,
         };
@@ -629,38 +665,15 @@ impl Model {
         }
 
         // Q4_K and Q4_0 matrices on the CPU re-arranged 8 rows side by side for the generation kernels
-        if !env_is("FASTGGUF_REPACK", "0") {
-            let t0 = Instant::now();
-            let mut ids: Vec<usize> = Vec::new();
-            for l in &m.layers {
-                ids.extend([Some(l.wq), l.wk, l.wv, Some(l.wo), l.ffn_gate, l.ffn_up, l.ffn_down].into_iter().flatten());
-                if let Some(sh) = &l.shexp {
-                    ids.extend([sh.ffn.gate, sh.ffn.up, sh.ffn.down]);
-                }
-            }
-            ids.push(m.output);
-            ids.sort_unstable();
-            ids.dedup();
-            let (mut bytes, mut n) = (0usize, 0usize);
-            for id in ids {
-                let t = &mut m.g.tensors[id];
-                if t.n_dims != 2 || t.rp.is_some() || t.gpu.is_some() {
-                    continue;
-                }
-                if let Some(rp) = repack::repack(t.typ, t.data, t.cols(), t.rows()) {
-                    bytes += rp.bytes();
-                    n += 1;
-                    t.rp = Some(rp);
-                }
-            }
-            if n > 0 {
-                println!(
-                    "[repack] {n} Q4_K / Q4_0 tensors ({:.0} MB) arranged for the 8-row kernel in {:.1}s",
-                    bytes as f64 / 1048576.0,
-                    t0.elapsed().as_secs_f64()
-                );
+        let mut ids: Vec<usize> = Vec::new();
+        for l in &m.layers {
+            ids.extend([Some(l.wq), l.wk, l.wv, Some(l.wo), l.ffn_gate, l.ffn_up, l.ffn_down].into_iter().flatten());
+            if let Some(sh) = &l.shexp {
+                ids.extend([sh.ffn.gate, sh.ffn.up, sh.ffn.down]);
             }
         }
+        ids.push(m.output);
+        repack_tensors(&mut m.g, ids);
 
         let nswa = m.is_swa.iter().filter(|&&s| s).count();
         println!(
@@ -696,8 +709,87 @@ impl Model {
         Ok(m)
     }
 
+    /// qwen4exp: its own weights, state and forward pass; the Model fields of the other
+    /// architectures stay empty
+    fn load_qwen4exp(mut g: Gguf, arch: String, n_ctx: usize) -> Result<Model, String> {
+        let q = Qwen4Exp::load(&g, n_ctx)?;
+        repack_tensors(&mut g, q.matrices());
+        let (n_vocab, n_embd) = (q.n_vocab(&g), q.n_embd());
+        println!("{}", q.summary);
+        println!("[Model] {} tensors, vocab={n_vocab} (CPU only)", g.tensors.len());
+        Ok(Model {
+            arch,
+            v_norm: false,
+            attn_scale: 0.0,
+            rope_scale: 1.0,
+            act_gelu: false,
+            rope_neox: true,
+            embd_scale: 1.0,
+            n_layer: 0,
+            n_embd,
+            n_ple: 0,
+            n_swa: 0,
+            n_kv_from_start: 0,
+            n_rot: 0,
+            n_rot_swa: 0,
+            rope_base: 0.0,
+            rope_base_swa: 0.0,
+            norm_eps: 0.0,
+            final_softcap: 0.0,
+            is_swa: Vec::new(),
+            kv_donor: Vec::new(),
+            n_ctx,
+            n_vocab,
+            n_expert: 0,
+            n_expert_used: 0,
+            ff_exp: 0,
+            moe_norm_w: true,
+            tok_embd: 0,
+            output: 0,
+            output_norm: Vec::new(),
+            ple_tok_embd: None,
+            ple_model_proj: None,
+            ple_proj_norm: Vec::new(),
+            rope_freqs: None,
+            cache_k: Vec::new(),
+            cache_v: Vec::new(),
+            cache_cap: Vec::new(),
+            kvq: false,
+            kbits: 0,
+            vbits: 0,
+            cache_kq: Vec::new(),
+            cache_vq: Vec::new(),
+            seq_ids: Vec::with_capacity(n_ctx),
+            x: Vec::new(),
+            cur: Vec::new(),
+            q: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            attn_out: Vec::new(),
+            ao: Vec::new(),
+            f: Vec::new(),
+            gate: Vec::new(),
+            up: Vec::new(),
+            ffn_out: Vec::new(),
+            ple_in: Vec::new(),
+            ple_t: Vec::new(),
+            ple_t2: Vec::new(),
+            logits: vec![0.0; n_vocab],
+            moe_probs: Vec::new(),
+            moe_h: Vec::new(),
+            sh_out: Vec::new(),
+            bb: None,
+            q4: Some(Box::new(q)),
+            layers: Vec::new(),
+            g,
+        })
+    }
+
     /// one token at position pos through the whole model; the result is in self.logits
     pub fn forward(&mut self, token: i32, pos: usize) -> Result<(), String> {
+        if let Some(q) = self.q4.as_deref_mut() {
+            return q.forward(&self.g.tensors, &[token], pos, &mut self.logits, true);
+        }
         let (n_embd, n_ple, eps) = (self.n_embd, self.n_ple, self.norm_eps);
         let tensors = &self.g.tensors;
 
@@ -849,11 +941,9 @@ impl Model {
             if l.ffn_gate_inp.is_some() {
                 moe_ffn(
                     tensors,
-                    l,
+                    l.experts(self.ff_exp, self.moe_norm_w),
                     n_embd,
-                    self.ff_exp,
                     self.n_expert_used,
-                    self.moe_norm_w,
                     &self.f,
                     &mut self.ffn_out,
                     &mut self.moe_probs,
@@ -902,6 +992,9 @@ impl Model {
     /// Batches of FG_BATCH tokens go through each layer together. Gemma 3n/4 per-layer inputs go
     /// token by token, and so does everything with FASTGGUF_BATCH=0 (same results, slower)
     pub fn forward_batch(&mut self, tokens: &[i32], pos0: usize) -> Result<(), String> {
+        if let Some(q) = self.q4.as_deref_mut() {
+            return q.forward(&self.g.tensors, tokens, pos0, &mut self.logits, true);
+        }
         let off = std::env::var("FASTGGUF_BATCH").map(|v| v == "0" || v == "off").unwrap_or(false);
         if tokens.len() == 1 || off || self.n_ple > 0 {
             for (i, &t) in tokens.iter().enumerate() {
@@ -1063,11 +1156,9 @@ impl Model {
                 for b in 0..nb {
                     moe_ffn(
                         tensors,
-                        l,
+                        l.experts(self.ff_exp, self.moe_norm_w),
                         e,
-                        self.ff_exp,
                         self.n_expert_used,
-                        self.moe_norm_w,
                         &bb.f[b * e..(b + 1) * e],
                         &mut bb.ffn[b * e..(b + 1) * e],
                         &mut self.moe_probs,
@@ -1117,6 +1208,9 @@ impl Model {
     /// how many tokens at the start of ids are already in the KV cache and can be kept
     /// (the longest common prefix with the previous request; at least the last token is re-run)
     pub fn reusable_prefix(&self, ids: &[i32]) -> usize {
+        if let Some(q) = &self.q4 {
+            return q.reusable_prefix(&self.seq_ids, ids);
+        }
         let lim = ids.len().saturating_sub(1).min(self.seq_ids.len());
         let mut keep = 0;
         while keep < lim && ids[keep] == self.seq_ids[keep] {
@@ -1252,6 +1346,12 @@ impl BatchBufs {
 
 impl Layer {
     /// the dense FFN of a layer without experts
+    fn experts(&self, ff: usize, norm_w: bool) -> Experts {
+        let gate = self.gate_exps.unwrap();
+        let (gate_inp, up, down) = (self.ffn_gate_inp.unwrap(), self.up_exps.unwrap(), self.down_exps.unwrap());
+        Experts { gate_inp, gate, up, down, ff, merged: false, norm_w }
+    }
+
     fn dense_ffn(&self) -> Ffn {
         Ffn { gate: self.ffn_gate.unwrap(), up: self.ffn_up.unwrap(), down: self.ffn_down.unwrap(), ff: self.ff_dim }
     }
@@ -1259,7 +1359,7 @@ impl Layer {
 
 impl Ffn {
     /// out = down(act(gate·x) · up·x) for one token; gate/up are scratch buffers (≥ ff long)
-    fn run(&self, tensors: &[Tensor], gelu: bool, x: &[f32], gate: &mut [f32], up: &mut [f32], out: &mut [f32]) -> Result<(), String> {
+    pub(crate) fn run(&self, tensors: &[Tensor], gelu: bool, x: &[f32], gate: &mut [f32], up: &mut [f32], out: &mut [f32]) -> Result<(), String> {
         let (gate, up) = (&mut gate[..self.ff], &mut up[..self.ff]);
         matvec(&tensors[self.gate], x, gate)?;
         matvec(&tensors[self.up], x, up)?;
@@ -1273,7 +1373,7 @@ impl Ffn {
 
     /// the same for nb tokens: rows of x/out are e apart, rows of the gate/up scratch lf apart
     #[allow(clippy::too_many_arguments)]
-    fn run_batch(
+    pub(crate) fn run_batch(
         &self,
         tensors: &[Tensor],
         gelu: bool,
@@ -1301,7 +1401,7 @@ impl Ffn {
 }
 
 /// one embedding row × scale
-fn read_embedding(t: &Tensor, row: i32, out: &mut [f32], scale: f32) -> Result<(), String> {
+pub(crate) fn read_embedding(t: &Tensor, row: i32, out: &mut [f32], scale: f32) -> Result<(), String> {
     if row < 0 || row as usize >= t.rows() {
         return Err(format!("token {row} is outside the vocabulary"));
     }
@@ -1316,24 +1416,35 @@ fn read_embedding(t: &Tensor, row: i32, out: &mut [f32], scale: f32) -> Result<(
     Ok(())
 }
 
-/// FFN with experts (llama.cpp build_moe_ffn for qwen3moe / qwen2moe): router → softmax → top-k
-/// experts → renormalize their weights (qwen3moe; qwen2moe keeps the softmax values, norm_w=false)
-/// → Σ w · down(SiLU(gate·x) · up·x). Row r of expert e starts at (e·rows + r)·stride inside the
-/// 3D tensor — no copies. The qwen2moe shared expert is added by the caller.
+/// the routed experts of one MoE layer: router and stacked 3D expert tensors, read from the mmap
+#[derive(Clone, Copy)]
+pub(crate) struct Experts {
+    pub gate_inp: usize,
+    pub gate: usize,
+    pub up: usize, // == gate when merged
+    pub down: usize,
+    pub ff: usize,       // hidden size of one expert
+    pub merged: bool,    // ffn_gate_up_exps: each expert's rows are [gate ff | up ff]
+    pub norm_w: bool,    // renormalize the top-k weights (qwen3moe) or keep the softmax values (qwen2moe)
+}
+
+/// FFN with experts (llama.cpp build_moe_ffn for qwen3moe / qwen2moe / qwen4exp): router → softmax →
+/// top-k experts → renormalized weights (unless !norm_w) → Σ w · down(SiLU(gate·x) · up·x). Row r of
+/// expert e starts at (e·rows + r)·stride inside the 3D tensor — no copies. A shared expert is added by
+/// the caller.
 #[allow(clippy::too_many_arguments)]
-fn moe_ffn(
+pub(crate) fn moe_ffn(
     tensors: &[Tensor],
-    l: &Layer,
+    ex: Experts,
     n_embd: usize,
-    ff: usize,
     k: usize,
-    norm_w: bool,
     x: &[f32],
     out: &mut [f32],
     probs: &mut [f32],
     h: &mut [f32],
 ) -> Result<(), String> {
-    matvec(&tensors[l.ffn_gate_inp.unwrap()], x, probs)?;
+    let ff = ex.ff;
+    matvec(&tensors[ex.gate_inp], x, probs)?;
     ops::softmax(probs);
     let mut sel = vec![0usize; k];
     let mut w = vec![0.0f32; k];
@@ -1345,12 +1456,14 @@ fn moe_ffn(
         wsum += probs[e];
         probs[e] = -1.0; // probabilities are ≥ 0: it will not be picked again
     }
-    if norm_w {
+    if ex.norm_w {
         let wsum = wsum.max(6.103_515_6e-5); // same limit as llama.cpp
         w.iter_mut().for_each(|v| *v /= wsum);
     }
 
-    let (tg, tu, td) = (&tensors[l.gate_exps.unwrap()], &tensors[l.up_exps.unwrap()], &tensors[l.down_exps.unwrap()]);
+    let (tg, tu, td) = (&tensors[ex.gate], &tensors[ex.up], &tensors[ex.down]);
+    // rows per expert, and where its up rows start
+    let (per, up_off) = if ex.merged { (2 * ff, ff) } else { (ff, 0) };
     let x = &x[..n_embd];
     let (sg, su) = (row_stride(tg.typ, n_embd as u64) as usize, row_stride(tu.typ, n_embd as u64) as usize);
     let (qg, qu) = (act_kind(tg.typ, n_embd), act_kind(tu.typ, n_embd));
@@ -1362,9 +1475,10 @@ fn moe_ffn(
     h[..k * ff].par_chunks_mut(ch).enumerate().for_each(|(ci, o)| {
         for (i, v) in o.iter_mut().enumerate() {
             let r = ci * ch + i;
-            let row = sel[r / ff] * ff + r % ff;
+            let row = sel[r / ff] * per + r % ff;
+            let urow = row + up_off;
             let gv = dot_row(tg.typ, qg, &tg.data[row * sg..(row + 1) * sg], &a, x);
-            let uv = dot_row(tu.typ, qu, &tu.data[row * su..(row + 1) * su], &a, x);
+            let uv = dot_row(tu.typ, qu, &tu.data[urow * su..(urow + 1) * su], &a, x);
             match (gv, uv) {
                 (Some(g), Some(u)) => *v = ops::silu(g) * u,
                 _ => fail.store(true, Ordering::Relaxed),
