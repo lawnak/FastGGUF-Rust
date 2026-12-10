@@ -18,7 +18,7 @@ Linux / macOS: `cargo build --release` (see the README).
 
 ### Features
 
-- **Models:** Gemma 2/3/3n/4, Qwen2/3, Qwen2 MoE, Qwen3 MoE, Llama and Mistral
+- **Models:** Gemma 2/3/3n/4, Qwen2/3, Qwen2 MoE, Qwen3 MoE, experimental Qwen4 (`qwen4exp`, CPU only), Llama and Mistral
 - **Quant types:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS
 - **CPU:** AVX2, AVX-VNNI and AVX-512 VNNI kernels in one binary, chosen at start-up; int8 GEMM for reading prompts in batches
 - **GPU:** OpenCL on NVIDIA, AMD and Intel, loaded at run time. Each GPU kernel is checked against the CPU before use, and models larger than VRAM are split between GPU and CPU

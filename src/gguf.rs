@@ -10,6 +10,7 @@ pub enum KvVal {
     Str(String),
     Num(f64),
     IntArr(Vec<i32>),
+    U64Arr(Vec<u64>),     // 64-bit integer arrays, exact (qwen4exp's 45-bit PLE hash multipliers)
     StrArr(Vec<Vec<u8>>), // raw bytes: tokenizer tokens are not always valid UTF-8
 }
 
@@ -139,6 +140,13 @@ impl Gguf {
                             }
                             KvVal::IntArr(v)
                         }
+                        10 | 11 => {
+                            let mut v = Vec::with_capacity(n.min(1 << 22));
+                            for _ in 0..n {
+                                v.push(r.u64()?);
+                            }
+                            KvVal::U64Arr(v)
+                        }
                         _ => {
                             // array of another type: skip it
                             for _ in 0..n {
@@ -201,7 +209,17 @@ impl Gguf {
         match self.kv(key) {
             Some(KvVal::Num(v)) => *v,
             Some(KvVal::IntArr(a)) if !a.is_empty() => a[0] as f64,
+            Some(KvVal::U64Arr(a)) if !a.is_empty() => a[0] as f64,
             _ => def,
+        }
+    }
+
+    /// an integer array (any element width) as u64; None if the key is missing or not an array
+    pub fn u64_arr(&self, key: &str) -> Option<Vec<u64>> {
+        match self.kv(key)? {
+            KvVal::IntArr(a) => Some(a.iter().map(|&v| v as i64 as u64).collect()),
+            KvVal::U64Arr(a) => Some(a.clone()),
+            _ => None,
         }
     }
 

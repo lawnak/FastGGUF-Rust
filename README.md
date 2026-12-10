@@ -29,6 +29,7 @@ fastgguf selftest
 | Q4_K / Q4_0 8-row repacked kernels | done |
 | Gemma 2/3/3n/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass | done |
 | Qwen2 MoE (`qwen2moe`: Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B) — shared expert with a sigmoid gate | done — new, not in the C version |
+| Experimental Qwen4 (`qwen4exp`, llama.cpp's preview format): hyper-connections, Gated DeltaNet, sparse attention (QSA), n-gram per-layer embeddings (incl. an FP8 `F8_E4M3` table), MoE + shared expert | done — new, CPU only, see below |
 | Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
@@ -52,8 +53,31 @@ logits match to 1e-6 (relative) for the prompt and 12 generated tokens, batched 
 token; in Q8_0 and Q4_K_M the greedy tokens are the same and the differences are the usual
 quantization rounding.
 
-Speed on that machine, CPU only, 8 threads (prompt / generation, tok/s, three runs each):
-C 47–56 / 21–24, Rust 52–67 / 21–25 — prompt reading is faster than C, generation the same.
+`qwen4exp` was checked the same way, on a small model with random weights (5 layers: 3 Gated
+DeltaNet and 2 attention layers with QSA block selection, 4 hyper-connection streams, 8 experts +
+the shared expert, the n-gram embeddings on one layer), written with llama.cpp's `gguf-py` and
+quantized with its `llama-quantize`:
+
+- in F32 the logits match llama.cpp to 1e-6 (relative) and the greedy tokens are the same —
+  batched, token by token, with the portable kernels, over several 64-token batches
+  (150-token prompt), when a conversation continues from a cached prefix, and with an FP8 table;
+- in Q8_0 and Q4_K_M fastgguf and llama.cpp stay 2–11% apart, while each of them is further than
+  that from its own F32 result: that gap is quantization rounding, not a difference in the model.
+  A greedy token can differ where the two best candidates are almost tied;
+- the other models give bit-for-bit the same logits as before `qwen4exp` was added.
+
+Limits of `qwen4exp`: CPU only; the model's state is recurrent, so a cached conversation is reused
+only when the new prompt continues it exactly (otherwise the prompt is read again); the
+multi-token-prediction layers are skipped; files converted with `--no-ple` (the n-gram table in a
+separate GGUF) and RoPE scaling are not supported. It has not been run on a real Qwen4 file. The
+official Qwen4 GGUFs may use another architecture name: those need their own support.
+On a mid-sized test model (8 layers, 64 experts, Q4_K_M) on a 4-core cloud machine it reads
+prompts at 225–260 tok/s and generates at 75–110 tok/s; llama.cpp does 677 / 147 there. Most of
+the gap is in prompt reading: llama.cpp runs the experts of a whole prompt batch together, while
+fastgguf runs them token by token (for every MoE model).
+
+Speed of `gemma-3-1b-it` on the i5-1135G7, CPU only, 8 threads (prompt / generation, tok/s,
+three runs each): C 47–56 / 21–24, Rust 52–67 / 21–25 — prompt reading is faster than C, generation the same.
 On one thread Rust generates ~8% slower. With the GPU both versions run at ~15 / 9: the MX450 is
 a small GPU and this model's IQ4_NL/Q3_K weights partly stay on the CPU, so every layer goes back
 and forth. Use `FASTGGUF_GPU=off` when the CPU is faster.
@@ -136,8 +160,9 @@ src/gpu.rs        OpenCL: runtime loading, kernels, upload, self-check
 src/server.rs     HTTP server, OpenAI API, web UI
 src/json.rs       JSON reader / string escaping
 src/model.rs      model loading and forward pass (incl. MoE)
+src/qwen4exp.rs   experimental Qwen4: hyper-connections, Gated DeltaNet, QSA, n-gram embeddings
 src/ops.rs        RMSNorm, RoPE, softmax, TurboQuant
 src/tokenizer.rs  tokenizer + chat templates
 src/sampler.rs    temperature / top-k / top-p / repeat penalty
-src/selftest.rs   kernel and sampler tests
+src/selftest.rs   kernel, fp16 / fp8 and sampler tests
 ```

@@ -20,6 +20,7 @@ mod matvec;
 mod model;
 mod ops;
 mod quant;
+mod qwen4exp;
 mod repack;
 mod sampler;
 mod selftest;
