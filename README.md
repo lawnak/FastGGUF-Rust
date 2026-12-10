@@ -28,6 +28,7 @@ fastgguf selftest
 | CPU kernels: AVX2, AVX-VNNI, AVX-512 VNNI — all in one binary, the best one picked at start-up | done |
 | Q4_K / Q4_0 8-row repacked kernels | done |
 | Gemma 2/3/3n/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass | done |
+| Qwen2 MoE (`qwen2moe`: Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B) — shared expert with a sigmoid gate | done — new, not in the C version |
 | Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
@@ -44,6 +45,12 @@ On `gemma-3-1b-it.Q2_K.gguf`, against the C release, on an Intel i5-1135G7 with 
 - `inspect` / `dump` print exactly the same text, and the GPU offload report is the same
   (131 tensors, 554 MB);
 - with AVX the results differ only in float rounding.
+
+Qwen2 MoE is not in the C version, so it was checked against llama.cpp instead, on a small
+`qwen2moe` model with random weights (3 layers, 16 experts, 4 used + the shared expert): in F32 the
+logits match to 1e-6 (relative) for the prompt and 12 generated tokens, batched and token by
+token; in Q8_0 and Q4_K_M the greedy tokens are the same and the differences are the usual
+quantization rounding.
 
 Speed on that machine, CPU only, 8 threads (prompt / generation, tok/s, three runs each):
 C 47–56 / 21–24, Rust 52–67 / 21–25 — prompt reading is faster than C, generation the same.

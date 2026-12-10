@@ -1,5 +1,5 @@
 // The model: config + weights + KV cache + buffers, and the forward pass.
-// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen3 / qwen3moe / llama (includes Mistral).
+// Architectures: gemma* (Gemma 2/3/3n/4) / qwen2 / qwen2moe / qwen3 / qwen3moe / llama (includes Mistral).
 
 use crate::batch;
 use crate::gguf::{Gguf, KvVal, Tensor};
@@ -38,6 +38,7 @@ pub struct Layer {
     gate_exps: Option<usize>,
     up_exps: Option<usize>,
     down_exps: Option<usize>,
+    shexp: Option<SharedExpert>, // qwen2moe
     ffn_post_norm: Option<Vec<f32>>,
     ple_inp_gate: Option<usize>,
     ple_proj: Option<usize>,
@@ -49,6 +50,22 @@ pub struct Layer {
     pub kv_dim: usize,
     pub q_dim: usize,
     pub ff_dim: usize,
+}
+
+/// a gate/up → activation → down FFN: tensor indices and the hidden size
+#[derive(Clone, Copy)]
+struct Ffn {
+    gate: usize,
+    up: usize,
+    down: usize,
+    ff: usize,
+}
+
+/// qwen2moe shared expert: a dense SiLU FFN on every token, added to the routed experts' output
+/// with the weight sigmoid(gate_inp · x)
+struct SharedExpert {
+    gate_inp: Vec<f32>,
+    ffn: Ffn,
 }
 
 #[allow(dead_code)] // n_ctx, n_vocab, n_expert and seq_ids are for the server (next phase)
@@ -79,6 +96,7 @@ pub struct Model {
     n_expert: usize,
     n_expert_used: usize,
     ff_exp: usize,
+    moe_norm_w: bool, // renormalize the top-k router weights (qwen3moe) or not (qwen2moe)
 
     tok_embd: usize,
     output: usize,
@@ -121,6 +139,7 @@ pub struct Model {
     pub logits: Vec<f32>,
     moe_probs: Vec<f32>,
     moe_h: Vec<f32>,
+    sh_out: Vec<f32>,
     bb: Option<Box<BatchBufs>>,
 }
 
@@ -299,12 +318,10 @@ impl Model {
             let ffn_gate_inp = if n_expert > 0 { g.tensor_index(&blk("ffn_gate_inp.weight")) } else { None };
             let (mut ffn_gate, mut ffn_up, mut ffn_down) = (None, None, None);
             let (mut gate_exps, mut up_exps, mut down_exps) = (None, None, None);
+            let mut shexp = None;
             let ff_dim;
             if let Some(gi) = ffn_gate_inp {
                 // MoE: the experts stay in the mmap so the OS reads only the chosen experts' pages
-                if g.tensor_index(&blk("ffn_gate_inp_shexp.weight")).is_some() {
-                    return Err(format!("L{i}: shared experts (qwen2moe) not supported"));
-                }
                 let (ge, ue, de) =
                     (must_t(&blk("ffn_gate_exps.weight"))?, must_t(&blk("ffn_up_exps.weight"))?, must_t(&blk("ffn_down_exps.weight"))?);
                 if ff_exp == 0 {
@@ -327,6 +344,24 @@ impl Model {
                 }
                 (gate_exps, up_exps, down_exps) = (Some(ge), Some(ue), Some(de));
                 ff_dim = ff_exp;
+
+                // shared expert (qwen2moe): gate [embd] + a dense FFN [embd → ff_shexp → embd]
+                if g.tensor_index(&blk("ffn_gate_inp_shexp.weight")).is_some()
+                    || g.tensor_index(&blk("ffn_gate_shexp.weight")).is_some()
+                {
+                    let gate_inp = must_f(&blk("ffn_gate_inp_shexp.weight"))?;
+                    let (sg, su, sd) =
+                        (must_t(&blk("ffn_gate_shexp.weight"))?, must_t(&blk("ffn_up_shexp.weight"))?, must_t(&blk("ffn_down_shexp.weight"))?);
+                    let ff = rows(sg);
+                    let mat = |t: usize, c: usize, r: usize| {
+                        let t = &g.tensors[t];
+                        t.n_dims == 2 && t.ne[0] == c as u64 && t.ne[1] == r as u64
+                    };
+                    if gate_inp.len() != n_embd || !mat(sg, n_embd, ff) || !mat(su, n_embd, ff) || !mat(sd, ff, n_embd) {
+                        return Err(format!("L{i}: shared expert shapes do not match embd={n_embd} ff_shexp={ff}"));
+                    }
+                    shexp = Some(SharedExpert { gate_inp, ffn: Ffn { gate: sg, up: su, down: sd, ff } });
+                }
             } else {
                 let gt = must_t(&blk("ffn_gate.weight"))?;
                 ffn_gate = Some(gt);
@@ -346,7 +381,7 @@ impl Model {
 
             max_q = max_q.max(q_dim);
             max_kv = max_kv.max(kv_dim);
-            max_ff = max_ff.max(ff_dim);
+            max_ff = max_ff.max(ff_dim).max(shexp.as_ref().map_or(0, |s| s.ffn.ff));
             layers.push(Layer {
                 attn_norm,
                 wq,
@@ -367,6 +402,7 @@ impl Model {
                 gate_exps,
                 up_exps,
                 down_exps,
+                shexp,
                 ffn_post_norm,
                 ple_inp_gate,
                 ple_proj,
@@ -477,6 +513,7 @@ impl Model {
             n_expert,
             n_expert_used,
             ff_exp,
+            moe_norm_w: arch != "qwen2moe",
             tok_embd,
             output,
             output_norm,
@@ -510,6 +547,7 @@ impl Model {
             logits: vec![0.0; n_vocab],
             moe_probs: vec![0.0; n_expert],
             moe_h: vec![0.0; n_expert_used * ff_exp],
+            sh_out: vec![0.0; n_embd],
             bb: None,
             layers,
             g,
@@ -537,7 +575,21 @@ impl Model {
                 }
                 let ids = {
                     let l = &m.layers[il];
-                    [Some(l.wq), l.wk, l.wv, Some(l.wo), l.ffn_gate, l.ffn_up, l.ffn_down, l.ple_inp_gate, l.ple_proj]
+                    let sh = l.shexp.as_ref().map(|s| s.ffn);
+                    [
+                        Some(l.wq),
+                        l.wk,
+                        l.wv,
+                        Some(l.wo),
+                        l.ffn_gate,
+                        l.ffn_up,
+                        l.ffn_down,
+                        sh.map(|f| f.gate),
+                        sh.map(|f| f.up),
+                        sh.map(|f| f.down),
+                        l.ple_inp_gate,
+                        l.ple_proj,
+                    ]
                 };
                 let (mut present, mut on) = (0, 0);
                 for id in ids {
@@ -582,6 +634,9 @@ impl Model {
             let mut ids: Vec<usize> = Vec::new();
             for l in &m.layers {
                 ids.extend([Some(l.wq), l.wk, l.wv, Some(l.wo), l.ffn_gate, l.ffn_up, l.ffn_down].into_iter().flatten());
+                if let Some(sh) = &l.shexp {
+                    ids.extend([sh.ffn.gate, sh.ffn.up, sh.ffn.down]);
+                }
             }
             ids.push(m.output);
             ids.sort_unstable();
@@ -622,9 +677,14 @@ impl Model {
         let out_t = &m.g.tensors[m.output];
         println!("[Model] {} tensors, output head: {} ({}), vocab={}", m.g.tensors.len(), out_t.name, type_name(out_t.typ), n_vocab);
         if n_expert > 0 {
+            let sh = match m.layers.iter().find_map(|l| l.shexp.as_ref()) {
+                Some(s) => format!(" + shared expert ff={}", s.ffn.ff),
+                None => String::new(),
+            };
             println!(
-                "[MoE] experts={n_expert}, used/token={n_expert_used}, ff_exp={} - experts read from mmap on demand",
-                m.ff_exp
+                "[MoE] experts={n_expert}, used/token={n_expert_used}, ff_exp={}{sh}, weights {} - experts read from mmap on demand",
+                m.ff_exp,
+                if m.moe_norm_w { "renormalized" } else { "as softmax" }
             );
         }
         if is_g3 {
@@ -793,22 +853,19 @@ impl Model {
                     n_embd,
                     self.ff_exp,
                     self.n_expert_used,
+                    self.moe_norm_w,
                     &self.f,
                     &mut self.ffn_out,
                     &mut self.moe_probs,
                     &mut self.moe_h,
                 )?;
-            } else {
-                let ffd = l.ff_dim;
-                let (gate, up) = (&mut self.gate[..ffd], &mut self.up[..ffd]);
-                matvec(&tensors[l.ffn_gate.unwrap()], &self.f, gate)?;
-                matvec(&tensors[l.ffn_up.unwrap()], &self.f, up)?;
-                if self.act_gelu {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::gelu(*g) * u);
-                } else {
-                    gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::silu(*g) * u);
+                if let Some(sh) = &l.shexp {
+                    sh.ffn.run(tensors, false, &self.f, &mut self.gate, &mut self.up, &mut self.sh_out)?;
+                    let w = ops::sigmoid(dot_f32(&sh.gate_inp, &self.f));
+                    axpy(&mut self.ffn_out, w, &self.sh_out);
                 }
-                matvec(&tensors[l.ffn_down.unwrap()], gate, &mut self.ffn_out)?;
+            } else {
+                l.dense_ffn().run(tensors, self.act_gelu, &self.f, &mut self.gate, &mut self.up, &mut self.ffn_out)?;
             }
             if let Some(pn) = &l.ffn_post_norm {
                 ops::rmsnorm_w(&mut self.ffn_out, pn, eps);
@@ -1010,26 +1067,24 @@ impl Model {
                         e,
                         self.ff_exp,
                         self.n_expert_used,
+                        self.moe_norm_w,
                         &bb.f[b * e..(b + 1) * e],
                         &mut bb.ffn[b * e..(b + 1) * e],
                         &mut self.moe_probs,
                         &mut self.moe_h,
                     )?;
                 }
+                // the shared expert is dense: the whole batch at once
+                if let Some(sh) = &l.shexp {
+                    sh.ffn.run_batch(tensors, false, &bb.f, e, &mut bb.gate, &mut bb.up, lf, &mut bb.sh, nb)?;
+                    let (f_all, sh_all) = (&bb.f, &bb.sh);
+                    bb.ffn[..nb * e].par_chunks_mut(e).enumerate().for_each(|(b, o)| {
+                        let w = ops::sigmoid(dot_f32(&sh.gate_inp, &f_all[b * e..(b + 1) * e]));
+                        axpy(o, w, &sh_all[b * e..(b + 1) * e]);
+                    });
+                }
             } else {
-                batch::matmul(&tensors[l.ffn_gate.unwrap()], &bb.f, e, &mut bb.gate, lf, nb)?;
-                batch::matmul(&tensors[l.ffn_up.unwrap()], &bb.f, e, &mut bb.up, lf, nb)?;
-                let (fd, gelu) = (l.ff_dim, self.act_gelu);
-                let up = &bb.up;
-                bb.gate[..nb * lf].par_chunks_mut(lf).enumerate().for_each(|(b, g)| {
-                    let u = &up[b * lf..b * lf + fd];
-                    if gelu {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::gelu(*g) * u);
-                    } else {
-                        g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::silu(*g) * u);
-                    }
-                });
-                batch::matmul(&tensors[l.ffn_down.unwrap()], &bb.gate, lf, &mut bb.ffn, e, nb)?;
+                l.dense_ffn().run_batch(tensors, self.act_gelu, &bb.f, e, &mut bb.gate, &mut bb.up, lf, &mut bb.ffn, nb)?;
             }
             let ao_all = &bb.ao;
             let out_scale = l.out_scale;
@@ -1164,13 +1219,16 @@ struct BatchBufs {
     gate: Vec<f32>,
     up: Vec<f32>,
     ffn: Vec<f32>,
+    sh: Vec<f32>, // shared expert output (qwen2moe)
 }
 
 impl BatchBufs {
     fn new(m: &Model) -> BatchBufs {
         let lq = m.layers.iter().map(|l| l.q_dim).max().unwrap_or(1).max(1);
         let lkv = m.layers.iter().map(|l| l.kv_dim).max().unwrap_or(1).max(1);
-        let lf = m.layers.iter().map(|l| l.ff_dim).max().unwrap_or(1).max(1);
+        let sh_ff = |l: &Layer| l.shexp.as_ref().map_or(0, |s| s.ffn.ff);
+        let lf = m.layers.iter().map(|l| l.ff_dim.max(sh_ff(l))).max().unwrap_or(1).max(1);
+        let has_sh = m.layers.iter().any(|l| l.shexp.is_some());
         let (b, e) = (FG_BATCH, m.n_embd);
         BatchBufs {
             lq,
@@ -1187,7 +1245,58 @@ impl BatchBufs {
             gate: vec![0.0; b * lf],
             up: vec![0.0; b * lf],
             ffn: vec![0.0; b * e],
+            sh: vec![0.0; if has_sh { b * e } else { 0 }],
         }
+    }
+}
+
+impl Layer {
+    /// the dense FFN of a layer without experts
+    fn dense_ffn(&self) -> Ffn {
+        Ffn { gate: self.ffn_gate.unwrap(), up: self.ffn_up.unwrap(), down: self.ffn_down.unwrap(), ff: self.ff_dim }
+    }
+}
+
+impl Ffn {
+    /// out = down(act(gate·x) · up·x) for one token; gate/up are scratch buffers (≥ ff long)
+    fn run(&self, tensors: &[Tensor], gelu: bool, x: &[f32], gate: &mut [f32], up: &mut [f32], out: &mut [f32]) -> Result<(), String> {
+        let (gate, up) = (&mut gate[..self.ff], &mut up[..self.ff]);
+        matvec(&tensors[self.gate], x, gate)?;
+        matvec(&tensors[self.up], x, up)?;
+        if gelu {
+            gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+        } else {
+            gate.iter_mut().zip(up.iter()).for_each(|(g, u)| *g = ops::silu(*g) * u);
+        }
+        matvec(&tensors[self.down], gate, out)
+    }
+
+    /// the same for nb tokens: rows of x/out are e apart, rows of the gate/up scratch lf apart
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch(
+        &self,
+        tensors: &[Tensor],
+        gelu: bool,
+        x: &[f32],
+        e: usize,
+        gate: &mut [f32],
+        up: &mut [f32],
+        lf: usize,
+        out: &mut [f32],
+        nb: usize,
+    ) -> Result<(), String> {
+        batch::matmul(&tensors[self.gate], x, e, gate, lf, nb)?;
+        batch::matmul(&tensors[self.up], x, e, up, lf, nb)?;
+        let (fd, up) = (self.ff, &*up);
+        gate[..nb * lf].par_chunks_mut(lf).enumerate().for_each(|(b, g)| {
+            let u = &up[b * lf..b * lf + fd];
+            if gelu {
+                g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::gelu(*g) * u);
+            } else {
+                g[..fd].iter_mut().zip(u).for_each(|(g, u)| *g = ops::silu(*g) * u);
+            }
+        });
+        batch::matmul(&tensors[self.down], gate, lf, out, e, nb)
     }
 }
 
@@ -1207,9 +1316,10 @@ fn read_embedding(t: &Tensor, row: i32, out: &mut [f32], scale: f32) -> Result<(
     Ok(())
 }
 
-/// FFN with experts (llama.cpp build_moe_ffn for qwen3moe): router → softmax → top-k experts →
-/// renormalize their weights → Σ w · down(SiLU(gate·x) · up·x). Row r of expert e starts at
-/// (e·rows + r)·stride inside the 3D tensor — no copies.
+/// FFN with experts (llama.cpp build_moe_ffn for qwen3moe / qwen2moe): router → softmax → top-k
+/// experts → renormalize their weights (qwen3moe; qwen2moe keeps the softmax values, norm_w=false)
+/// → Σ w · down(SiLU(gate·x) · up·x). Row r of expert e starts at (e·rows + r)·stride inside the
+/// 3D tensor — no copies. The qwen2moe shared expert is added by the caller.
 #[allow(clippy::too_many_arguments)]
 fn moe_ffn(
     tensors: &[Tensor],
@@ -1217,6 +1327,7 @@ fn moe_ffn(
     n_embd: usize,
     ff: usize,
     k: usize,
+    norm_w: bool,
     x: &[f32],
     out: &mut [f32],
     probs: &mut [f32],
@@ -1234,8 +1345,10 @@ fn moe_ffn(
         wsum += probs[e];
         probs[e] = -1.0; // probabilities are ≥ 0: it will not be picked again
     }
-    let wsum = wsum.max(6.103_515_6e-5); // same limit as llama.cpp
-    w.iter_mut().for_each(|v| *v /= wsum);
+    if norm_w {
+        let wsum = wsum.max(6.103_515_6e-5); // same limit as llama.cpp
+        w.iter_mut().for_each(|v| *v /= wsum);
+    }
 
     let (tg, tu, td) = (&tensors[l.gate_exps.unwrap()], &tensors[l.up_exps.unwrap()], &tensors[l.down_exps.unwrap()]);
     let x = &x[..n_embd];
@@ -1303,8 +1416,10 @@ pub fn moe_summary(g: &Gguf, arch: &str) -> Option<String> {
         }
     }
     let n_used = g.num(&format!("{arch}.expert_used_count"), 0.0) as i64;
+    let ff_sh = g.num(&format!("{arch}.expert_shared_feed_forward_length"), 0.0) as i64;
+    let sh = if ff_sh > 0 { format!(", shared expert ff={ff_sh}") } else { String::new() };
     Some(format!(
-        "MoE: experts={n_exp}, used/token={n_used}, ff_exp={}\n     dense weights {:.2} GB (always read) + experts {:.2} GB (~{:.2} GB read per token)",
+        "MoE: experts={n_exp}, used/token={n_used}, ff_exp={}{sh}\n     dense weights {:.2} GB (always read) + experts {:.2} GB (~{:.2} GB read per token)",
         g.num(&format!("{arch}.expert_feed_forward_length"), 0.0) as i64,
         (all_b - exp_b) as f64 / 1e9,
         exp_b as f64 / 1e9,
