@@ -82,6 +82,20 @@ On one thread Rust generates ~8% slower. With the GPU both versions run at ~15 /
 a small GPU and this model's IQ4_NL/Q3_K weights partly stay on the CPU, so every layer goes back
 and forth. Use `FASTGGUF_GPU=off` when the CPU is faster.
 
+Against llama.cpp, `gemma-3-1b-it` Q4_K_M on a 4-core cloud Xeon (AVX-512 VNNI), CPU only,
+4 threads, the same 93-token chat prompt, 200 tokens, ctx 2048 (prompt / generation, tok/s, three
+runs each, alternated):
+
+| | prompt | generation |
+|---|---|---|
+| llama.cpp (`llama-completion`, `GGML_NATIVE=ON`) | 220–230 | 24.3–25.7 |
+| fastgguf (portable build) | 150–157 | 21.2–23.5 |
+| fastgguf (`-C target-cpu=native`) | 163–176 | 21.1–23.2 |
+
+Generation is ~12% slower than llama.cpp; prompt reading reaches ~70–75% of its speed.
+`llama-bench` gives 216 ± 21 / 26.4 ± 1.8 on the same machine. llama.cpp was built from the copy
+bundled in `llama-cpp-python` 0.3.38 (commit `f5e6915`); on a shared cloud machine the runs vary by about ±5%.
+
 What made the kernels fast (worth knowing before changing `simd.rs`):
 
 - **fp16 scales are loaded with `vmovd` through inline asm** (`h2fp`). Written with intrinsics,
