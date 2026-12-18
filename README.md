@@ -83,18 +83,21 @@ a small GPU and this model's IQ4_NL/Q3_K weights partly stay on the CPU, so ever
 and forth. Use `FASTGGUF_GPU=off` when the CPU is faster.
 
 Against llama.cpp, `gemma-3-1b-it` Q4_K_M on a 4-core cloud Xeon (AVX-512 VNNI), CPU only,
-4 threads, the same 93-token chat prompt, 200 tokens, ctx 2048 (prompt / generation, tok/s, three
-runs each, alternated):
+the same 93-token chat prompt, 200 tokens, ctx 2048 (prompt / generation, tok/s, three runs each,
+alternated):
 
-| | prompt | generation |
+| | 4 threads | 1 thread |
 |---|---|---|
-| llama.cpp (`llama-completion`, `GGML_NATIVE=ON`) | 220–230 | 24.3–25.7 |
-| fastgguf (portable build) | 150–157 | 21.2–23.5 |
-| fastgguf (`-C target-cpu=native`) | 163–176 | 21.1–23.2 |
+| llama.cpp (`llama-completion`, `GGML_NATIVE=ON`) | 220–230 / 24.3–25.7 | 49–65 / 7.7–8.6 |
+| fastgguf (portable build) | 150–157 / 21.2–23.5 | 44–48 / 9.3–9.8 |
+| fastgguf (`-C target-cpu=native`) | 163–176 / 21.1–23.2 | 39–54 / 9.1–9.7 |
 
-Generation is ~12% slower than llama.cpp; prompt reading reaches ~70–75% of its speed.
-`llama-bench` gives 216 ± 21 / 26.4 ± 1.8 on the same machine. llama.cpp was built from the copy
-bundled in `llama-cpp-python` 0.3.38 (commit `f5e6915`); on a shared cloud machine the runs vary by about ±5%.
+On 4 threads generation is ~12% slower than llama.cpp; on one thread it is ~16% faster, so the
+kernels themselves are quick and the 4-thread gap is in how the work is split across threads.
+Prompt reading reaches ~70–75% of llama.cpp's speed on 4 threads and ~77–80% on one.
+`llama-bench` gives 216 ± 21 / 26.4 ± 1.8 on 4 threads. llama.cpp was built from the copy
+bundled in `llama-cpp-python` 0.3.38 (commit `f5e6915`) and run with `-t 1 -tb 1` for one thread,
+fastgguf with `RAYON_NUM_THREADS=1`; on a shared cloud machine the runs vary by about ±5%.
 
 What made the kernels fast (worth knowing before changing `simd.rs`):
 
