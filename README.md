@@ -99,6 +99,18 @@ Prompt reading reaches ~70–75% of llama.cpp's speed on 4 threads and ~77–80%
 bundled in `llama-cpp-python` 0.3.38 (commit `f5e6915`) and run with `-t 1 -tb 1` for one thread,
 fastgguf with `RAYON_NUM_THREADS=1`; on a shared cloud machine the runs vary by about ±5%.
 
+The same comparison with `Qwen3-1.7B` Q4_K_M (unsloth's file: Q4_K with Q6_K `ffn_down`/`attn_v`
+and output), same machine and settings, 89-token prompt, portable fastgguf build:
+
+| | 4 threads | 1 thread |
+|---|---|---|
+| llama.cpp | 246–255 / 20.9–21.4 | 71–74 / 6.3–6.7 |
+| fastgguf | 125–132 / 20.2–21.0 | 40–40.4 / 7.4–7.6 |
+
+Generation is within ~3% of llama.cpp on 4 threads and ~15% faster on one. Prompt reading is
+only ~51–56% of llama.cpp's speed: only the Q4_K / Q4_0 tensors are repacked for the 8-row kernel,
+so the Q6_K ones stay on the slower path (likely cause, not measured separately).
+
 What made the kernels fast (worth knowing before changing `simd.rs`):
 
 - **fp16 scales are loaded with `vmovd` through inline asm** (`h2fp`). Written with intrinsics,
