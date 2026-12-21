@@ -267,6 +267,19 @@ fn test_tokenizer(fails: &mut i32) {
     // the typed "<s>" stays text: "<s" + ">", not the control token
     let ok = got == Ok(vec![5, 6, 4, 7, 9, 10, 11, 3, 15, 14]);
     report("tokenizer SPM", ok, format!("{got:?}"), fails);
+
+    // printed: HTML tags and operators that are tokens; not printed: control tokens and markers
+    let tokens = ["<td>", "</s>", "<=>", "<|>", "▁a", "<0x41>", "<eos>", "<unk>", "<|channel>", "<channel|>"];
+    let types = [4, 4, 1, 1, 1, 6, 3, 2, 4, 4];
+    let print = |types: &[i32]| {
+        let scores = Kv { key: "tokenizer.ggml.scores".into(), val: KvVal::FloatArr(vec![0.0; tokens.len()]) };
+        let t = vocab("llama", &tokens, types, scores)?;
+        Ok::<_, String>(String::from_utf8_lossy(&(0..tokens.len() as i32).flat_map(|id| t.token_bytes(id)).collect::<Vec<_>>()).into_owned())
+    };
+    // a file without token types: everything that looks like a tag stays hidden
+    let (typed, untyped) = (print(&types), print(&[]));
+    let ok = typed.as_deref() == Ok("<td></s><=><|> aA") && untyped.as_deref() == Ok(" aA");
+    report("tokenizer output", ok, format!("{typed:?} {untyped:?}"), fails);
 }
 
 fn test_sampler(fails: &mut i32) {

@@ -55,6 +55,10 @@ Llama SPM, GPT-2 and StarCoder are identical, and so are the Tekken and SmolLM s
 vocabulary). Gemma 3 differs only where the text contains `</s>`: it is an HTML tag in that vocabulary,
 but llama.cpp treats it as a control token. Without a model file, `selftest` checks small cases.
 
+The text printed for each token was compared the same way, and turning the 30,000 texts into tokens and
+back restores every one of them. HTML tags that are single tokens (Gemma) are printed; Gemma 4's markers
+(`<|channel>`, `<|tool_call>`...) are not, although llama.cpp prints them.
+
 Qwen2 MoE is not in the C version, so it was checked against llama.cpp instead, on a small
 `qwen2moe` model with random weights (3 layers, 16 experts, 4 used + the shared expert): in F32 the
 logits match to 1e-6 (relative) for the prompt and 12 generated tokens, batched and token by

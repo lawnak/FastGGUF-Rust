@@ -354,10 +354,6 @@ impl Tokenizer {
         self.map.get(s).copied().unwrap_or(-1)
     }
 
-    fn is_control(&self, id: i32) -> bool {
-        id >= 0 && (id as usize) < self.ttype.len() && self.ttype[id as usize] == TOKEN_TYPE_CONTROL
-    }
-
     fn add_stop(&mut self, id: i32) {
         if id < 0 {
             return;
@@ -655,17 +651,24 @@ impl Tokenizer {
         self.encode_chat(&one, pos == 0 && self.add_bos, pos > 0)
     }
 
-    /// a non-printing control token? (token_type CONTROL or the special-token shape)
+    /// a token that is never printed: CONTROL, UNKNOWN, or a marker like <|channel> that the file lists
+    /// under another type. Tags such as <td> are ordinary text (Gemma has a token for each of them)
     fn is_special(&self, id: i32) -> bool {
-        if self.is_control(id) {
+        let ty = self.ttype.get(id as usize);
+        if matches!(ty, Some(&(TOKEN_TYPE_CONTROL | TOKEN_TYPE_UNKNOWN))) {
             return true;
         }
         let w = &self.tokens[id as usize];
         let n = w.len();
+        if n < 2 || w[0] != b'<' || w[n - 1] != b'>' {
+            return false;
+        }
+        let (open, close) = (n >= 4 && w[1] == b'|', n >= 4 && w[n - 2] == b'|');
         if self.is_bpe {
-            n >= 4 && w[0] == b'<' && w[1] == b'|' && w[n - 2] == b'|' && w[n - 1] == b'>'
+            open && close
         } else {
-            n >= 2 && w[0] == b'<' && w[n - 1] == b'>'
+            // without token types in the file the shape is all there is to go by
+            open || close || ty.is_none()
         }
     }
 
