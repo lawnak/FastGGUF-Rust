@@ -30,7 +30,7 @@ fastgguf selftest
 | Gemma 2/3/3n/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass | done |
 | Qwen2 MoE (`qwen2moe`: Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B) — shared expert with a sigmoid gate | done — new, not in the C version |
 | Experimental Qwen4 (`qwen4exp`, llama.cpp's preview format): hyper-connections, Gated DeltaNet, sparse attention (QSA), n-gram per-layer embeddings (incl. an FP8 `F8_E4M3` table), MoE + shared expert | done — new, CPU only, see below |
-| Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
+| Tokenizer (SPM by token score, BPE by merge rank), chat templates, sampler, terminal chat | done — ids checked against llama.cpp, see below |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
 | `serve`: web UI, `/v1/chat/completions` (stream + non-stream), `/v1/models`, up to 4 models, parallel / chain / loop modes, prompt-cache reuse, `FASTGGUF_API_KEY` | done |
@@ -75,6 +75,22 @@ On a mid-sized test model (8 layers, 64 experts, Q4_K_M) on a 4-core cloud machi
 prompts at 225–260 tok/s and generates at 75–110 tok/s; llama.cpp does 677 / 147 there. Most of
 the gap is in prompt reading: llama.cpp runs the experts of a whole prompt batch together, while
 fastgguf runs them token by token (for every MoE model).
+
+The tokenizer gives the same ids as llama.cpp (commit `71cc0a4`) on ~16,500 texts — source code,
+numbers, punctuation, many scripts, emoji, runs of spaces and newlines, random mixes, and every code
+point up to U+31FFF — and on 1,500 random conversations per chat template. Checked files: Llama 3.2 1B
+(`llama-bpe`), Qwen3 0.6B (`qwen2`), Gemma 3 270M and Mistral 7B v0.3 (SPM), and llama.cpp's
+vocabulary-only files for Gemma 4, Qwen3.5 and Llama 2. What to know:
+
+- pre-tokenizers: `llama-bpe`, `qwen2`, `qwen35`, `gemma4` and a few that share their rules. For any
+  other name (Mistral's `tekken`, `gpt-2`, …) the nearest one is used and the `[Tokenizer]` line says
+  so: the ids can then differ here and there;
+- files without `tokenizer.ggml.merges` (or SPM files without scores) still load and use longest match;
+- `tokenizer.ggml.add_space_prefix` is not used (it was off in llama.cpp for this check): the Mistral
+  template writes its spaces itself, so in Llama 2 / old Mistral files the very first `[INST]` starts
+  with `[` instead of `▁[`;
+- one known difference: in Gemma 3 `</s>` is an ordinary HTML tag and stays one token, as the file
+  says; llama.cpp treats it as a control token and splits it.
 
 Speed of `gemma-3-1b-it` on the i5-1135G7, CPU only, 8 threads (prompt / generation, tok/s,
 three runs each): C 47–56 / 21–24, Rust 52–67 / 21–25 — prompt reading is faster than C, generation the same.
@@ -192,6 +208,7 @@ src/model.rs      model loading and forward pass (incl. MoE)
 src/qwen4exp.rs   experimental Qwen4: hyper-connections, Gated DeltaNet, QSA, n-gram embeddings
 src/ops.rs        RMSNorm, RoPE, softmax, TurboQuant
 src/tokenizer.rs  tokenizer + chat templates
+src/pretok.rs     BPE pre-tokenizers (word rules) + Unicode categories
 src/sampler.rs    temperature / top-k / top-p / repeat penalty
-src/selftest.rs   kernel, fp16 / fp8 and sampler tests
+src/selftest.rs   kernel, fp16 / fp8, sampler and tokenizer tests
 ```

@@ -1,14 +1,16 @@
 // `fastgguf selftest`: every kernel against an independent float reference, the AVX2
-// kernels against the portable ones, the repacked layout, fp8, the sampler, RoPE and TurboQuant.
+// kernels against the portable ones, the repacked layout, fp8, the sampler, RoPE, TurboQuant and
+// the tokenizer (on small vocabularies built here: no model file is needed).
 
-use crate::gguf::Tensor;
+use crate::gguf::{Gguf, Kv, KvVal, Tensor};
 use crate::matvec::{act_kind, dot_row, matvec, Act, QAct};
 use crate::ops::{self, kvq};
+use crate::pretok;
 use crate::quant::*;
 use crate::repack;
 use crate::sampler::{top_k_select, Sampler};
 use crate::simd::{self, Level};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Msg, Tokenizer};
 
 struct Rng(u64);
 impl Rng {
@@ -324,6 +326,118 @@ fn test_kvq(rng: &mut Rng, fails: &mut i32) {
     }
 }
 
+/// a tokenizer from (id, text, token type, score) and merges, as if read from a file
+fn vocab(model: &str, pre: &str, entries: &[(usize, &str, i32, f32)], merges: &[&str]) -> Tokenizer {
+    let n = entries.iter().map(|e| e.0 + 1).max().unwrap_or(0);
+    let (mut tokens, mut types, mut scores) = (vec![Vec::new(); n], vec![5; n], vec![0.0; n]); // 5: unused
+    for &(id, text, typ, score) in entries {
+        (tokens[id], types[id], scores[id]) = (text.as_bytes().to_vec(), typ, score);
+    }
+    let mut kvs = vec![
+        ("model", KvVal::Str(model.into())),
+        ("tokens", KvVal::StrArr(tokens)),
+        ("token_type", KvVal::IntArr(types)),
+    ];
+    if model == "llama" {
+        kvs.push(("scores", KvVal::F32Arr(scores)));
+    }
+    if !pre.is_empty() {
+        kvs.push(("pre", KvVal::Str(pre.into())));
+    }
+    if !merges.is_empty() {
+        kvs.push(("merges", KvVal::StrArr(merges.iter().map(|m| m.as_bytes().to_vec()).collect())));
+    }
+    let kvs = kvs.into_iter().map(|(k, val)| Kv { key: format!("tokenizer.ggml.{k}"), val }).collect();
+    Tokenizer::build(&Gguf { version: 3, alignment: 32, kvs, tensors: Vec::new() }).unwrap().0
+}
+
+fn test_tokenizer(fails: &mut i32) {
+    let mut check = |name: &str, got: Vec<i32>, want: &[i32]| {
+        let ok = got == want;
+        report(name, ok, if ok { format!("{got:?}") } else { format!("{got:?} (want {want:?})") }, fails);
+    };
+
+    // every merge of Llama 3 that can apply inside "pipelining", in rank order, with the real ids
+    const MERGES: [(&str, usize); 43] = [
+        ("i n", 258), ("i ng", 287), ("in g", 287), ("e l", 301), ("p e", 375), ("i p", 575), ("l i", 747),
+        ("n g", 983), ("n ing", 1251), ("ni ng", 1251), ("nin g", 1251), ("p i", 2554), ("i pe", 3527),
+        ("ip e", 3527), ("l in", 3817), ("li n", 3817), ("i ning", 5859), ("in ing", 5859), ("ini ng", 5859),
+        ("inin g", 5859), ("i ni", 6729), ("in i", 6729), ("n i", 7907), ("e li", 12574), ("el i", 12574),
+        ("p ipe", 14086), ("pi pe", 14086), ("pip e", 14086), ("e lin", 33830), ("el in", 33830),
+        ("eli n", 33830), ("l ining", 35981), ("li ning", 35981), ("lin ing", 35981), ("p el", 48624),
+        ("pe l", 48624), ("p ip", 52601), ("pi p", 52601), ("i nin", 65544), ("in in", 65544), ("ini n", 65544),
+        ("i pel", 82179), ("ip el", 82179),
+    ];
+    let ascii: Vec<String> = ('!'..='~').map(|c| c.to_string()).collect(); // ids 0..93 in Llama 3
+    let joined: Vec<String> = MERGES.iter().map(|m| m.0.replace(' ', "")).collect();
+    let mut entries: Vec<_> = ascii.iter().enumerate().map(|(i, s)| (i, s.as_str(), 1, 0.0)).collect();
+    entries.extend(joined.iter().zip(&MERGES).map(|(s, m)| (m.1, s.as_str(), 1, 0.0)));
+    entries.extend([(220, "Ġ", 1, 0.0), (128009, "<|eot_id|>", 3, 0.0), (128010, "<think>", 4, 0.0)]);
+    entries.push((128011, "<|im_end|>", 4, 0.0)); // a role token with the wrong type
+    let merges: Vec<&str> = MERGES.iter().map(|m| m.0).collect();
+    let bpe = vocab("gpt2", "llama-bpe", &entries, &merges);
+    check("bpe pipelining", bpe.encode("pipelining", false), &[52601, 301, 5859]);
+    check("bpe words", bpe.encode("in in3in", false), &[258, 220, 258, 18, 258]);
+    let spelled = |s: &str| s.bytes().map(|c| c as i32 - 33).collect::<Vec<_>>();
+    check("bpe control text", bpe.encode("<|eot_id|>", false), &spelled("<|eot_id|>"));
+    check("bpe role text", bpe.encode("<|im_end|>", false), &spelled("<|im_end|>"));
+    check("bpe user-defined", bpe.encode("in<think>in", false), &[258, 128010, 258]);
+    check("bpe without pre", vocab("gpt2", "", &entries, &merges).encode("pipelining", false), &[52601, 301, 5859]);
+    // a file without merges still loads: longest match
+    check("bpe without merges", vocab("gpt2", "llama-bpe", &entries, &[]).encode("pipelining", false), &[14086, 35981]);
+
+    // SPM joins by score: "ab" and "cd" come before "abc" and "bcd", which longest match would take
+    let mut spm = vec![
+        (0, "<unk>", 2, 0.0), (1, "<s>", 3, 0.0), (2, "</s>", 3, 0.0), (3, "<0x0A>", 6, 0.0), (4, "<0xC3>", 6, 0.0),
+        (5, "<0xA9>", 6, 0.0), (6, "ab", 1, -1.0), (7, "cd", 1, -2.0), (8, "bc", 1, -3.0), (9, "bcd", 1, -4.0),
+        (10, "abc", 1, -5.0), (11, "▁", 1, -6.0), (12, "a", 1, -7.0), (13, "b", 1, -8.0), (14, "c", 1, -9.0),
+        (15, "d", 1, -10.0), (16, "▁[", 1, -5.5), (17, "[", 1, -11.0), (18, "<", 1, -12.0), (19, "s", 1, -13.0),
+        (20, ">", 1, -14.0), (21, "<s", 1, -15.0), (22, "\n\n", 4, 0.0), (23, "]", 1, -16.0), (24, "/", 1, -17.0),
+    ];
+    for (i, c) in ["I", "N", "S", "T"].into_iter().enumerate() {
+        spm.push((25 + i, c, 1, -20.0));
+    }
+    let t = vocab("llama", "", &spm, &[]);
+    check("spm by score", t.encode("abcd abc", false), &[6, 7, 11, 10]);
+    check("spm control text", t.encode("<s>", false), &[21, 20]);
+    check("spm user-defined, bytes", t.encode("a\n\n\né", false), &[12, 22, 3, 4, 5]);
+    // [INST] is plain text in this vocabulary, so "▁[" must form across the template's pieces
+    let one = [Msg { role: "user".into(), content: "ab".into() }];
+    check("spm template text", t.encode_chat(&one, false, false), &t.encode("[INST] ab [/INST]", false));
+    let flat: Vec<_> = spm.iter().map(|e| (e.0, e.1, e.2, -1000.0)).collect();
+    check("spm without scores", vocab("llama", "", &flat, &[]).encode("abcd", false), &[10, 15]);
+
+    // Gemma 4: merges over an SPM-style vocabulary; runs of newlines are tokens without merges
+    let g4 = [
+        (0, "<0xC3>", 6, 0.0), (1, "<0xA9>", 6, 0.0), (2, "▁", 1, 0.0), (3, "a", 1, 0.0), (4, "b", 1, 0.0),
+        (5, "\n", 1, 0.0), (6, "\n\n\n", 1, 0.0), (7, "▁a", 1, 0.0), (8, "ab", 1, 0.0), (9, "▁ab", 1, 0.0),
+    ];
+    let t = vocab("gemma4", "", &g4, &["a b", "▁ a", "▁a b"]);
+    check("gemma4 bpe", t.encode(" ab\n\n\n aé", false), &[2, 8, 6, 7, 0, 1]);
+
+    // the word rules, each checked against llama.cpp
+    let (l3, q2, q35) = (pretok::LLAMA3, pretok::QWEN2, pretok::QWEN35);
+    let cases: [(pretok::Pre, &[&str]); 12] = [
+        (l3, &["I", "'m", " he", "'LL", " it", "'ſ", " o", "'clock"]),
+        (l3, &["123", "456", "7", " ", "890", ".", "12"]),
+        (q2, &["1", "2", "3", " ", "4", ".", "5"]),
+        (l3, &["fn", " main", "()", " {\n", "   ", " let", " x", " =", " ", "5", ";\n\n", "}"]),
+        (l3, &["a", " \n \n", " ", " b", "  "]),
+        (l3, &["\r\n\n", "\t", "\tx", "\u{a0}", "\u{a0}y", " \u{3000}"]),
+        (q2, &["Привет", ",", " 世界", "！\n", "안녕", "٣", "½", "x", "²"]),
+        (l3, &["नमस", "्त", "े"]),
+        (q35, &["नमस्ते"]),
+        (l3, &["_foo", "_bar", "(\"", "baz", "\");"]),
+        (l3, &[" 😀👍🏽", "a"]),
+        (pretok::Pre::Lines, &["a  b", "\n\n", " c", "\n"]),
+    ];
+    for (i, (rule, want)) in cases.iter().enumerate() {
+        let text = want.concat();
+        let got = rule.split(&text);
+        report(&format!("pre-tokenizer {}", i + 1), got == *want, format!("{got:?}"), fails);
+    }
+}
+
 pub fn cmd_selftest() -> i32 {
     let start = simd::level();
     println!("kernels: {} | testing: {}", simd::cpu_name(), levels().iter().map(|l| short(*l)).collect::<Vec<_>>().join(", "));
@@ -358,6 +472,7 @@ pub fn cmd_selftest() -> i32 {
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);
     test_kvq(&mut rng, &mut fails);
+    test_tokenizer(&mut fails);
     simd::set_level(start);
 
     if fails == 0 {

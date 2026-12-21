@@ -19,6 +19,7 @@ mod json;
 mod matvec;
 mod model;
 mod ops;
+mod pretok;
 mod quant;
 mod qwen4exp;
 mod repack;

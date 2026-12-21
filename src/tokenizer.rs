@@ -1,8 +1,10 @@
-// Tokenizer — SentencePiece (SPM) or GPT-2 BPE, greedy longest-prefix match, plus the chat
-// templates (role tokens are added by id, never matched from text).
+// Tokenizer — SentencePiece (SPM, joins by token score) or BPE (joins by merge rank), plus the
+// chat templates (role tokens are added by id, never matched from text).
 
 use crate::gguf::{Gguf, KvVal};
-use std::collections::HashMap;
+use crate::pretok::{self, Pre};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tmpl {
@@ -25,7 +27,29 @@ impl Tmpl {
     }
 }
 
+const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
+const TOKEN_TYPE_USER_DEFINED: i32 = 4;
+
+/// how text becomes tokens
+enum Algo {
+    /// (left id, right id) → (rank, joined id); whole_words: a word that is a token needs no merges
+    Bpe { pre: Pre, whole_words: bool, merges: HashMap<(i32, i32), (u32, i32)> },
+    /// id → rank, the token with the best score first
+    Spm { rank: Vec<u32> },
+    /// the file has no merges / no scores: greedy longest match, close but not exact
+    Longest,
+}
+
+/// a piece of the text while its characters are being joined; the pieces form a linked list
+struct Sym {
+    start: usize,
+    len: usize, // 0: joined into the piece on its left
+    id: i32,    // -1: not in the vocabulary
+    prev: usize,
+    next: usize,
+}
+const NONE: usize = usize::MAX;
 
 #[derive(Clone)]
 pub struct Msg {
@@ -38,8 +62,10 @@ pub struct Tokenizer {
     map: HashMap<Box<[u8]>, i32>,
     pub bos_id: i32,
     pub stop_ids: Vec<i32>,
+    algo: Algo,
+    user: Vec<Vec<i32>>,  // first byte → the user-defined tokens that are matched in raw text
     byte_tok: [i32; 256], // SPM: <0xXX> → id (or -1)
-    pub is_bpe: bool,     // GPT-2 BPE (Qwen, Llama 3) or SentencePiece (Gemma, Mistral)
+    pub is_bpe: bool,     // byte-level vocabulary (Qwen, Llama 3), or ▁ for a space and <0xXX> (Gemma, Mistral)
     pub add_bos: bool,
     pub tmpl: Tmpl,
     ttype: Vec<i32>,
@@ -78,6 +104,21 @@ fn utf8_decode(s: &[u8]) -> (u32, usize) {
 
 impl Tokenizer {
     pub fn load(g: &Gguf) -> Result<Tokenizer, String> {
+        let (t, kind) = Tokenizer::build(g)?;
+        let stops: Vec<String> = t.stop_ids.iter().map(|i| i.to_string()).collect();
+        println!(
+            "[Tokenizer] {} tokens ({kind}), template={}, bos={} add_bos={}, stops={} ",
+            t.tokens.len(),
+            t.tmpl.name(),
+            t.bos_id,
+            t.add_bos as i32,
+            stops.join(" ")
+        );
+        Ok(t)
+    }
+
+    /// the tokenizer and a description of its kind; prints nothing
+    pub fn build(g: &Gguf) -> Result<(Tokenizer, String), String> {
         let tokens = match g.kv("tokenizer.ggml.tokens") {
             Some(KvVal::StrArr(v)) => v.clone(),
             _ => return Err("tokenizer.ggml.tokens not found".into()),
@@ -97,6 +138,8 @@ impl Tokenizer {
             map,
             bos_id: -1,
             stop_ids: Vec::new(),
+            algo: Algo::Longest,
+            user: vec![Vec::new(); 256],
             byte_tok: [-1; 256],
             is_bpe,
             add_bos: false,
@@ -185,17 +228,18 @@ impl Tokenizer {
             t.add_bos = true;
         }
 
-        let stops: Vec<String> = t.stop_ids.iter().map(|i| i.to_string()).collect();
-        println!(
-            "[Tokenizer] {} tokens ({}), template={}, bos={} add_bos={}, stops={} ",
-            t.tokens.len(),
-            if is_bpe { "BPE" } else { "SPM" },
-            t.tmpl.name(),
-            t.bos_id,
-            t.add_bos as i32,
-            stops.join(" ")
-        );
-        Ok(t)
+        let kind = t.load_algo(g);
+        for id in 0..t.tokens.len() as i32 {
+            let typ = t.ttype.get(id as usize).copied().unwrap_or(TOKEN_TYPE_NORMAL);
+            let w = &t.tokens[id as usize];
+            // a role or end token stays out of reach of the text even if the file marks it user-defined
+            let reserved = id == t.bos_id || t.is_stop(id) || (is_bpe && t.is_special(id));
+            if typ == TOKEN_TYPE_USER_DEFINED && !reserved && !w.is_empty() && std::str::from_utf8(w).is_ok() {
+                t.user[w[0] as usize].push(id);
+            }
+        }
+
+        Ok((t, kind))
     }
 
     /// an empty tokenizer (self-test of the sampler)
@@ -205,6 +249,8 @@ impl Tokenizer {
             map: HashMap::new(),
             bos_id: -1,
             stop_ids: Vec::new(),
+            algo: Algo::Longest,
+            user: vec![Vec::new(); 256],
             byte_tok: [-1; 256],
             is_bpe: false,
             add_bos: false,
@@ -215,8 +261,79 @@ impl Tokenizer {
         }
     }
 
+    /// picks the algorithm from what the file holds and returns its description
+    fn load_algo(&mut self, g: &Gguf) -> String {
+        let gemma4 = g.str("tokenizer.ggml.model") == Some("gemma4"); // BPE merges over an SPM-style vocabulary
+        if !self.is_bpe && !gemma4 {
+            let scores: Vec<f32> = match g.kv("tokenizer.ggml.scores") {
+                Some(KvVal::F32Arr(v)) => v.clone(),
+                Some(KvVal::IntArr(v)) => v.iter().map(|&s| s as f32).collect(),
+                _ => Vec::new(),
+            };
+            // some converters write the same score for every token: that is no order to join by
+            let mut normal = (0..self.tokens.len().min(scores.len()))
+                .filter(|&i| self.ttype.get(i).is_none_or(|&t| t == TOKEN_TYPE_NORMAL))
+                .map(|i| scores[i]);
+            let first = normal.next();
+            if scores.len() < self.tokens.len() || normal.all(|s| Some(s) == first) {
+                return "SPM without scores: longest match".into();
+            }
+            let mut order: Vec<usize> = (0..scores.len()).collect();
+            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            let mut rank = vec![0u32; scores.len()];
+            for w in order.windows(2) {
+                rank[w[1]] = rank[w[0]] + (scores[w[1]] != scores[w[0]]) as u32; // equal scores share a rank
+            }
+            self.algo = Algo::Spm { rank };
+            return "SPM".into();
+        }
+
+        let list: &[Vec<u8>] = match g.kv("tokenizer.ggml.merges") {
+            Some(KvVal::StrArr(v)) => v,
+            _ => &[],
+        };
+        let mut merges = HashMap::with_capacity(list.len());
+        for (rank, m) in list.iter().enumerate() {
+            // "left right"; neither part is empty
+            let Some(sp) = m.iter().skip(1).position(|&c| c == b' ').map(|p| p + 1) else { continue };
+            let (a, b) = (&m[..sp], &m[sp + 1..]);
+            let ids = (self.text_id(a), self.text_id(b));
+            let joined = self.text_id(&[a, b].concat());
+            if ids.0 >= 0 && ids.1 >= 0 && joined >= 0 {
+                merges.entry(ids).or_insert((rank as u32, joined));
+            }
+        }
+        if merges.is_empty() {
+            return "BPE without merges: longest match".into();
+        }
+        let name = if gemma4 { "gemma4" } else { g.str("tokenizer.ggml.pre").unwrap_or("") };
+        let (kind, (pre, whole_words)) = match pretok::by_name(name) {
+            Some(p) => (format!("BPE {name}"), p),
+            None => {
+                // the word rules of the model families differ little: take the nearest one
+                let qwen = g.str("general.architecture").is_some_and(|a| a.starts_with("qwen"));
+                let near = if qwen { "qwen2" } else { "llama-bpe" };
+                let what = if name.is_empty() { "no pre-tokenizer named".into() } else { format!("unknown pre-tokenizer {name}") };
+                (format!("BPE, {what}: using {near}"), pretok::by_name(near).unwrap())
+            }
+        };
+        self.algo = Algo::Bpe { pre, whole_words, merges };
+        kind
+    }
+
     pub fn lookup(&self, s: &[u8]) -> i32 {
         self.map.get(s).copied().unwrap_or(-1)
+    }
+
+    /// like lookup, for text: control tokens never come from text — the template adds them by id,
+    /// otherwise the user could break the template by typing them
+    fn text_id(&self, s: &[u8]) -> i32 {
+        let id = self.lookup(s);
+        if self.is_control(id) {
+            -1
+        } else {
+            id
+        }
     }
 
     fn is_control(&self, id: i32) -> bool {
@@ -240,12 +357,11 @@ impl Tokenizer {
         self.stop_ids.contains(&id)
     }
 
-    /// SPM: space → U+2581, BPE: the GPT-2 byte → code point map; then greedy longest match
-    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
-        let src = text.as_bytes();
-        let mut buf = Vec::with_capacity(src.len() * 3);
-        if self.is_bpe {
-            for &c in src {
+    /// text as the vocabulary spells it — SPM: space → U+2581, BPE: the GPT-2 byte → code point map
+    fn spell(&self, text: &str) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(text.len() * 3);
+        for c in text.bytes() {
+            if self.is_bpe {
                 let cp = self.byte_cp[c as usize] as u32;
                 if cp < 0x80 {
                     buf.push(cp as u8);
@@ -253,33 +369,151 @@ impl Tokenizer {
                     buf.push((0xC0 | (cp >> 6)) as u8);
                     buf.push((0x80 | (cp & 0x3F)) as u8);
                 }
-            }
-        } else {
-            for &c in src {
-                if c == b' ' {
-                    buf.extend_from_slice(&[0xE2, 0x96, 0x81]);
-                } else {
-                    buf.push(c);
-                }
+            } else if c == b' ' {
+                buf.extend_from_slice(&[0xE2, 0x96, 0x81]);
+            } else {
+                buf.push(c);
             }
         }
-        let mut ids = Vec::with_capacity(buf.len() + 2);
+        buf
+    }
+
+    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
+        let mut ids = Vec::with_capacity(text.len() / 2 + 2);
         if add_bos && self.bos_id >= 0 {
             ids.push(self.bos_id);
         }
+        if let Algo::Longest = self.algo {
+            self.longest_match(&self.spell(text), &mut ids);
+            return ids;
+        }
+        let mut at = 0;
+        for (start, id) in self.find_user_defined(text) {
+            self.encode_plain(&text[at..start], &mut ids);
+            ids.push(id);
+            at = start + self.tokens[id as usize].len();
+        }
+        self.encode_plain(&text[at..], &mut ids);
+        ids
+    }
+
+    /// Where user-defined tokens (<think>, Gemma's runs of newlines and spaces, HTML tags) stand in
+    /// the raw text, in order. They are cut out before anything else: the longest token first, each
+    /// from left to right.
+    fn find_user_defined(&self, text: &str) -> Vec<(usize, i32)> {
+        let src = text.as_bytes();
+        let len = |id: i32| self.tokens[id as usize].len();
+        let mut hits = Vec::new();
+        for (i, &c) in src.iter().enumerate() {
+            for &id in &self.user[c as usize] {
+                if src[i..].starts_with(&self.tokens[id as usize]) {
+                    hits.push((Reverse(len(id)), id, i));
+                }
+            }
+        }
+        hits.sort_unstable();
+        let mut taken = vec![false; if hits.is_empty() { 0 } else { src.len() }];
+        let mut found = Vec::new();
+        for (_, id, i) in hits {
+            // what is taken so far is at least as long, so an overlap covers one of the two ends
+            let end = i + len(id);
+            if !taken[i] && !taken[end - 1] {
+                taken[i..end].fill(true);
+                found.push((i, id));
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// text without user-defined tokens
+    fn encode_plain(&self, text: &str, ids: &mut Vec<i32>) {
+        let Algo::Bpe { pre, whole_words, .. } = &self.algo else {
+            return self.join(&self.spell(text), ids);
+        };
+        for word in pre.split(text) {
+            let buf = self.spell(word);
+            // Gemma 4 has a token for every run of newlines, but no merges that build them
+            if *whole_words || (*pre == Pre::Lines && word.starts_with('\n')) {
+                let id = self.text_id(&buf);
+                if id >= 0 {
+                    ids.push(id);
+                    continue;
+                }
+            }
+            self.join(&buf, ids);
+        }
+    }
+
+    /// The loop shared by BPE and SPM: start from single characters and keep joining the best pair
+    /// of neighbours (lowest rank, the leftmost of equals) until no pair can be joined.
+    fn join(&self, buf: &[u8], ids: &mut Vec<i32>) {
+        let mut syms: Vec<Sym> = Vec::with_capacity(buf.len());
+        let mut at = 0;
+        while at < buf.len() {
+            let len = utf8_decode(&buf[at..]).1;
+            let i = syms.len();
+            let next = if at + len < buf.len() { i + 1 } else { NONE };
+            syms.push(Sym { start: at, len, id: self.text_id(&buf[at..at + len]), prev: i.wrapping_sub(1), next });
+            at += len;
+        }
+
+        // (rank, left piece, length of both, joined id)
+        let mut queue = BinaryHeap::new();
+        let push = |queue: &mut BinaryHeap<_>, syms: &[Sym], left: usize| {
+            if left == NONE || syms[left].next == NONE {
+                return;
+            }
+            let (l, r) = (&syms[left], &syms[syms[left].next]);
+            let len = l.len + r.len;
+            let joined = match &self.algo {
+                Algo::Bpe { merges, .. } => merges.get(&(l.id, r.id)).copied(),
+                Algo::Spm { rank } => {
+                    let id = self.text_id(&buf[l.start..l.start + len]);
+                    (id >= 0).then(|| (rank[id as usize], id))
+                }
+                Algo::Longest => None,
+            };
+            if let Some((rank, id)) = joined {
+                queue.push(Reverse((rank, left, len, id)));
+            }
+        };
+        for i in 0..syms.len() {
+            push(&mut queue, &syms, i);
+        }
+        while let Some(Reverse((_, left, len, id))) = queue.pop() {
+            // pieces only grow, so another length means that this pair is gone
+            let right = syms[left].next;
+            if syms[left].len == 0 || right == NONE || syms[left].len + syms[right].len != len {
+                continue;
+            }
+            let next = syms[right].next;
+            syms[right].len = 0;
+            (syms[left].len, syms[left].id, syms[left].next) = (len, id, next);
+            if next != NONE {
+                syms[next].prev = left;
+            }
+            push(&mut queue, &syms, syms[left].prev);
+            push(&mut queue, &syms, left);
+        }
+
+        for s in syms.iter().filter(|s| s.len > 0) {
+            if s.id >= 0 {
+                ids.push(s.id);
+            } else {
+                // a character outside the vocabulary: its bytes
+                let bytes = buf[s.start..s.start + s.len].iter().map(|&b| self.byte_tok[b as usize]);
+                ids.extend(bytes.filter(|&b| b >= 0));
+            }
+        }
+    }
+
+    /// greedy longest match, for files without merges / scores
+    fn longest_match(&self, buf: &[u8], ids: &mut Vec<i32>) {
         let mut i = 0;
         while i < buf.len() {
             let max_l = (buf.len() - i).min(64);
-            let mut found = None;
-            for l in (1..=max_l).rev() {
-                let id = self.lookup(&buf[i..i + l]);
-                // control tokens never come from text: the template adds them by id, otherwise
-                // the user could break the template by typing them
-                if id >= 0 && !self.is_control(id) {
-                    found = Some((id, l));
-                    break;
-                }
-            }
+            let found = (1..=max_l).rev().map(|l| (self.text_id(&buf[i..i + l]), l)).find(|f| f.0 >= 0);
             match found {
                 Some((id, l)) => {
                     ids.push(id);
@@ -295,7 +529,6 @@ impl Tokenizer {
                 }
             }
         }
-        ids
     }
 
     fn push_text(&self, out: &mut Vec<i32>, a: &str, b: &str) {
@@ -356,8 +589,21 @@ impl Tokenizer {
                 self.push_text(&mut b, "\n\n", "");
             }
             Tmpl::Mistral => {
+                // [INST] is a control token in newer files and plain text in older ones. The text
+                // between two tokens is encoded in one go: nothing is joined across a cut.
+                let mut text = String::new();
+                let special = |b: &mut Vec<i32>, text: &mut String, name: &str| {
+                    let id = self.lookup(name.as_bytes());
+                    if id >= 0 {
+                        self.push_text(b, text, "");
+                        text.clear();
+                        b.push(id);
+                    } else {
+                        text.push_str(name);
+                    }
+                };
                 if close_prev {
-                    self.push_special(&mut b, "</s>");
+                    special(&mut b, &mut text, "</s>");
                 }
                 // system is merged into the first user message that follows
                 let mut sys: Option<&str> = None;
@@ -367,20 +613,19 @@ impl Tokenizer {
                         continue;
                     }
                     if m.role == "assistant" {
-                        self.push_text(&mut b, " ", &m.content);
-                        self.push_special(&mut b, "</s>");
+                        text += &format!(" {}", m.content);
+                        special(&mut b, &mut text, "</s>");
                     } else {
-                        self.push_special(&mut b, "[INST]");
+                        special(&mut b, &mut text, "[INST]");
                         if let Some(s) = sys.take() {
-                            self.push_text(&mut b, " ", s);
-                            self.push_text(&mut b, "\n\n", &m.content);
+                            text += &format!(" {s}\n\n{} ", m.content);
                         } else {
-                            self.push_text(&mut b, " ", &m.content);
+                            text += &format!(" {} ", m.content);
                         }
-                        self.push_text(&mut b, " ", "");
-                        self.push_special(&mut b, "[/INST]");
+                        special(&mut b, &mut text, "[/INST]");
                     }
                 }
+                self.push_text(&mut b, &text, "");
             }
             Tmpl::Gemma4 => {
                 if close_prev {

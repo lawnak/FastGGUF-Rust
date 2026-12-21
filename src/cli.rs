@@ -227,6 +227,7 @@ pub fn cmd_dump(path: &Path) -> Result<(), String> {
             KvVal::Num(n) => format!("{} = {}\n", kv.key, fmt_g(*n)),
             KvVal::IntArr(a) => format!("{} = [{} ints]\n", kv.key, a.len()),
             KvVal::U64Arr(a) => format!("{} = [{} ints]\n", kv.key, a.len()),
+            KvVal::F32Arr(a) => format!("{} = {}\n", kv.key, fmt_g(a.len() as f64)), // like the C version
             KvVal::StrArr(a) => format!("{} = [{} strings]\n", kv.key, a.len()),
         };
         let _ = out.write_all(line.as_bytes());
