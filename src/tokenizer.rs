@@ -1,8 +1,11 @@
-// Tokenizer — SentencePiece (SPM) or GPT-2 BPE, greedy longest-prefix match, plus the chat
-// templates (role tokens are added by id, never matched from text).
+// Tokenizer — SentencePiece (SPM: merges by token score) or BPE (merges in the order of the file),
+// plus the chat templates (role tokens are added by id, never matched from text).
 
 use crate::gguf::{Gguf, KvVal};
-use std::collections::HashMap;
+use crate::pretok::Pre;
+use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tmpl {
@@ -25,7 +28,75 @@ impl Tmpl {
     }
 }
 
+const TOKEN_TYPE_UNKNOWN: i32 = 2;
 const TOKEN_TYPE_CONTROL: i32 = 3;
+const TOKEN_TYPE_USER: i32 = 4; // <think>, <table>, runs of newlines...: matched before the text is split
+const TOKEN_TYPE_BYTE: i32 = 6; // <0xXX>
+
+/// how text becomes tokens
+enum Algo {
+    /// (left id, right id) → (rank, id of both together)
+    Bpe { pre: Pre, merges: HashMap<(i32, i32), (u32, i32)> },
+    /// score of each token, higher first
+    Spm(Vec<f32>),
+    /// the file has neither merges nor scores: the longest token that matches
+    Longest,
+}
+
+/// a piece of the text while it is being merged: len 0 = already part of the one before it
+struct Sym {
+    prev: usize,
+    next: usize,
+    start: usize,
+    len: usize,
+    id: i32,
+}
+const NONE: usize = usize::MAX;
+
+/// joins neighbours, best (lowest key, then leftmost) pair first, until no pair is known.
+/// pair(left, right) gives the key and the token of the two together
+fn merge(sym: &mut [Sym], pair: impl Fn(&Sym, &Sym) -> Option<(i64, i32)>) {
+    // (key, left, right, length of both, token)
+    let mut queue: BinaryHeap<Reverse<(i64, usize, usize, usize, i32)>> = BinaryHeap::with_capacity(sym.len());
+    let add = |q: &mut BinaryHeap<_>, sym: &[Sym], l: usize, r: usize| {
+        if l != NONE && r != NONE {
+            if let Some((key, id)) = pair(&sym[l], &sym[r]) {
+                q.push(Reverse((key, l, r, sym[l].len + sym[r].len, id)));
+            }
+        }
+    };
+    for r in 1..sym.len() {
+        add(&mut queue, sym, r - 1, r);
+    }
+    while let Some(Reverse((_, l, r, len, id))) = queue.pop() {
+        // one of the two was merged with something else in the meantime
+        if sym[l].len == 0 || sym[r].len == 0 || sym[l].len + sym[r].len != len {
+            continue;
+        }
+        sym[l].len = len;
+        sym[l].id = id;
+        sym[l].next = sym[r].next;
+        sym[r].len = 0;
+        let (prev, next) = (sym[l].prev, sym[l].next);
+        if next != NONE {
+            sym[next].prev = l;
+        }
+        add(&mut queue, sym, prev, l);
+        add(&mut queue, sym, l, next);
+    }
+}
+
+/// one symbol per item of (start, len, token id)
+fn symbols(parts: impl Iterator<Item = (usize, usize, i32)>) -> Vec<Sym> {
+    let mut v: Vec<Sym> = parts
+        .enumerate()
+        .map(|(i, (start, len, id))| Sym { prev: i.wrapping_sub(1), next: i + 1, start, len, id })
+        .collect();
+    if let Some(last) = v.last_mut() {
+        last.next = NONE;
+    }
+    v
+}
 
 #[derive(Clone)]
 pub struct Msg {
@@ -45,6 +116,9 @@ pub struct Tokenizer {
     ttype: Vec<i32>,
     byte_cp: [u16; 256], // BPE: byte → codepoint (GPT-2 map)
     cp_byte: [i16; 512], // BPE: codepoint → byte (or -1)
+    byte_id: [i32; 256], // BPE: byte → the token of that byte alone (or -1)
+    user_len: Vec<Vec<usize>>, // first byte → lengths of the user-defined tokens, longest first
+    algo: Algo,
 }
 
 fn parse_byte_token(s: &[u8]) -> Option<u8> {
@@ -104,6 +178,9 @@ impl Tokenizer {
             ttype,
             byte_cp: [0; 256],
             cp_byte: [-1; 512],
+            byte_id: [-1; 256],
+            user_len: vec![Vec::new(); 256],
+            algo: Algo::Longest,
         };
         if is_bpe {
             // GPT-2 map: printable bytes stay as they are, the rest move to 256+
@@ -147,6 +224,17 @@ impl Tokenizer {
             }
         }
 
+        for (i, s) in t.tokens.iter().enumerate() {
+            if t.ttype.get(i) == Some(&TOKEN_TYPE_USER) && !s.is_empty() && std::str::from_utf8(s).is_ok() {
+                t.user_len[s[0] as usize].push(s.len());
+            }
+        }
+        for v in &mut t.user_len {
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.dedup();
+        }
+        t.algo = t.load_algo(g);
+
         // the chat template: from tokenizer.chat_template first, then from the vocabulary
         let cts = g.str("tokenizer.chat_template").unwrap_or("");
         let has = |s: &str| cts.contains(s);
@@ -189,13 +277,57 @@ impl Tokenizer {
         println!(
             "[Tokenizer] {} tokens ({}), template={}, bos={} add_bos={}, stops={} ",
             t.tokens.len(),
-            if is_bpe { "BPE" } else { "SPM" },
+            if matches!(t.algo, Algo::Bpe { .. }) || is_bpe { "BPE" } else { "SPM" },
             t.tmpl.name(),
             t.bos_id,
             t.add_bos as i32,
             stops.join(" ")
         );
         Ok(t)
+    }
+
+    fn load_algo(&mut self, g: &Gguf) -> Algo {
+        if self.is_bpe {
+            for b in 0..256 {
+                self.byte_id[b] = self.text_id(&self.map_bytes(&[b as u8]));
+            }
+        }
+        if let Some(KvVal::StrArr(list)) = g.kv("tokenizer.ggml.merges") {
+            // tokenizer.ggml.model = gemma4: BPE on plain UTF-8 with U+2581 for spaces
+            let pre = if self.is_bpe { g.str("tokenizer.ggml.pre").unwrap_or("") } else { "gemma4" };
+            let pre = Pre::from_name(pre).unwrap_or_else(|| {
+                println!("[Tokenizer] unknown pre-tokenizer '{pre}': using gpt-2's, some tokens may differ from the original");
+                Pre::Gpt2
+            });
+            return Algo::Bpe { pre, merges: self.rank_merges(list) };
+        }
+        match g.kv("tokenizer.ggml.scores") {
+            Some(KvVal::FloatArr(v)) if !self.is_bpe && v.len() >= self.tokens.len() => Algo::Spm(v.clone()),
+            _ => {
+                println!("[Tokenizer] no merges or scores in the file: taking the longest match, some tokens may differ");
+                Algo::Longest
+            }
+        }
+    }
+
+    /// "left right" lines, best first → pairs of token ids
+    fn rank_merges(&self, list: &[Vec<u8>]) -> HashMap<(i32, i32), (u32, i32)> {
+        let ids: Vec<(i32, i32, i32)> = list
+            .par_iter()
+            .map(|m| {
+                // the left part has at least one byte, which can itself be a space
+                let Some(sp) = m.iter().skip(1).position(|&b| b == b' ') else { return (-1, -1, -1) };
+                let (l, r) = (&m[..sp + 1], &m[sp + 2..]);
+                (self.text_id(l), self.text_id(r), self.text_id(&[l, r].concat()))
+            })
+            .collect();
+        let mut merges = HashMap::with_capacity(list.len());
+        for (rank, (l, r, id)) in ids.into_iter().enumerate() {
+            if l >= 0 && r >= 0 && id >= 0 {
+                merges.entry((l, r)).or_insert((rank as u32, id));
+            }
+        }
+        merges
     }
 
     /// an empty tokenizer (self-test of the sampler)
@@ -212,6 +344,9 @@ impl Tokenizer {
             ttype: Vec::new(),
             byte_cp: [0; 256],
             cp_byte: [-1; 512],
+            byte_id: [-1; 256],
+            user_len: vec![Vec::new(); 256],
+            algo: Algo::Longest,
         }
     }
 
@@ -240,46 +375,140 @@ impl Tokenizer {
         self.stop_ids.contains(&id)
     }
 
-    /// SPM: space → U+2581, BPE: the GPT-2 byte → code point map; then greedy longest match
-    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
-        let src = text.as_bytes();
-        let mut buf = Vec::with_capacity(src.len() * 3);
-        if self.is_bpe {
-            for &c in src {
-                let cp = self.byte_cp[c as usize] as u32;
-                if cp < 0x80 {
-                    buf.push(cp as u8);
-                } else {
-                    buf.push((0xC0 | (cp >> 6)) as u8);
-                    buf.push((0x80 | (cp & 0x3F)) as u8);
-                }
-            }
-        } else {
-            for &c in src {
-                if c == b' ' {
-                    buf.extend_from_slice(&[0xE2, 0x96, 0x81]);
-                } else {
-                    buf.push(c);
-                }
-            }
+    /// token that ordinary text may become. Control tokens never come from text: the template adds
+    /// them by id, otherwise the user could break the template by typing them
+    fn text_id(&self, s: &[u8]) -> i32 {
+        let id = self.lookup(s);
+        if id >= 0 && matches!(self.ttype.get(id as usize), Some(&(TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_CONTROL | TOKEN_TYPE_BYTE))) {
+            return -1;
         }
-        let mut ids = Vec::with_capacity(buf.len() + 2);
+        id
+    }
+
+    /// the user-defined token at the start of s, if any (the longest one)
+    fn user_token(&self, s: &[u8]) -> Option<(i32, usize)> {
+        self.user_len[s[0] as usize].iter().filter(|&&l| l <= s.len()).find_map(|&l| {
+            let id = self.lookup(&s[..l]);
+            (id >= 0 && self.ttype.get(id as usize) == Some(&TOKEN_TYPE_USER)).then_some((id, l))
+        })
+    }
+
+    pub fn encode(&self, text: &str, add_bos: bool) -> Vec<i32> {
+        let mut ids = Vec::with_capacity(text.len() / 3 + 2);
         if add_bos && self.bos_id >= 0 {
             ids.push(self.bos_id);
         }
+        // user-defined tokens come out first, the text between them is tokenized on its own
+        let (mut start, mut i) = (0, 0);
+        while i < text.len() {
+            if let Some((id, l)) = self.user_token(&text.as_bytes()[i..]) {
+                self.encode_plain(&text[start..i], &mut ids);
+                ids.push(id);
+                i += l;
+                start = i;
+            } else {
+                i += 1;
+            }
+        }
+        self.encode_plain(&text[start..], &mut ids);
+        ids
+    }
+
+    fn encode_plain(&self, text: &str, ids: &mut Vec<i32>) {
+        if text.is_empty() {
+            return;
+        }
+        match &self.algo {
+            Algo::Bpe { pre, merges } => {
+                let pair = |l: &Sym, r: &Sym| merges.get(&(l.id, r.id)).map(|&(rank, id)| (rank as i64, id));
+                if self.is_bpe {
+                    pre.split(text, |word| {
+                        if pre.whole_word_first() {
+                            let id = self.text_id(&self.map_bytes(word.as_bytes()));
+                            if id >= 0 {
+                                ids.push(id);
+                                return;
+                            }
+                        }
+                        let mut sym = symbols(word.bytes().enumerate().map(|(i, b)| (i, 1, self.byte_id[b as usize])));
+                        merge(&mut sym, pair);
+                        self.push_symbols(word, &sym, ids);
+                    });
+                } else {
+                    let text = text.replace(' ', "\u{2581}");
+                    pre.split(&text, |line| {
+                        let id = if line.starts_with('\n') { self.text_id(line.as_bytes()) } else { -1 };
+                        if id >= 0 {
+                            ids.push(id);
+                            return;
+                        }
+                        let mut sym = self.char_symbols(line);
+                        merge(&mut sym, pair);
+                        self.push_symbols(line, &sym, ids);
+                    });
+                }
+            }
+            Algo::Spm(scores) => {
+                let text = text.replace(' ', "\u{2581}");
+                let mut sym = self.char_symbols(&text);
+                merge(&mut sym, |l, r| {
+                    let id = self.text_id(&text.as_bytes()[l.start..l.start + l.len + r.len]);
+                    // the highest score first: its bits, flipped so that they sort as an integer
+                    let key = |s: f32| {
+                        let b = (0.0 - s).to_bits() as i32;
+                        (b ^ (((b >> 31) as u32) >> 1) as i32) as i64
+                    };
+                    (id >= 0).then(|| (key(scores[id as usize]), id))
+                });
+                self.push_symbols(&text, &sym, ids);
+            }
+            Algo::Longest => self.encode_longest(text, ids),
+        }
+    }
+
+    fn char_symbols(&self, text: &str) -> Vec<Sym> {
+        symbols(text.char_indices().map(|(i, c)| {
+            let l = c.len_utf8();
+            (i, l, self.text_id(&text.as_bytes()[i..i + l]))
+        }))
+    }
+
+    /// the merged tokens in order; a character that is no token goes out as its bytes
+    fn push_symbols(&self, text: &str, sym: &[Sym], ids: &mut Vec<i32>) {
+        for s in sym.iter().filter(|s| s.len > 0) {
+            if s.id >= 0 {
+                ids.push(s.id);
+            } else {
+                let bytes = &text.as_bytes()[s.start..s.start + s.len];
+                ids.extend(bytes.iter().map(|&b| self.byte_tok[b as usize]).filter(|&id| id >= 0));
+            }
+        }
+    }
+
+    /// BPE: the GPT-2 byte → code point map, as UTF-8
+    fn map_bytes(&self, src: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(src.len() * 2);
+        for &c in src {
+            let cp = self.byte_cp[c as usize] as u32;
+            if cp < 0x80 {
+                buf.push(cp as u8);
+            } else {
+                buf.push((0xC0 | (cp >> 6)) as u8);
+                buf.push((0x80 | (cp & 0x3F)) as u8);
+            }
+        }
+        buf
+    }
+
+    fn encode_longest(&self, text: &str, ids: &mut Vec<i32>) {
+        let buf = if self.is_bpe { self.map_bytes(text.as_bytes()) } else { text.replace(' ', "\u{2581}").into_bytes() };
         let mut i = 0;
         while i < buf.len() {
             let max_l = (buf.len() - i).min(64);
-            let mut found = None;
-            for l in (1..=max_l).rev() {
-                let id = self.lookup(&buf[i..i + l]);
-                // control tokens never come from text: the template adds them by id, otherwise
-                // the user could break the template by typing them
-                if id >= 0 && !self.is_control(id) {
-                    found = Some((id, l));
-                    break;
-                }
-            }
+            let found = (1..=max_l).rev().find_map(|l| {
+                let id = self.text_id(&buf[i..i + l]);
+                (id >= 0).then_some((id, l))
+            });
             match found {
                 Some((id, l)) => {
                     ids.push(id);
@@ -295,7 +524,6 @@ impl Tokenizer {
                 }
             }
         }
-        ids
     }
 
     fn push_text(&self, out: &mut Vec<i32>, a: &str, b: &str) {

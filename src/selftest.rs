@@ -1,9 +1,11 @@
 // `fastgguf selftest`: every kernel against an independent float reference, the AVX2
-// kernels against the portable ones, the repacked layout, fp8, the sampler, RoPE and TurboQuant.
+// kernels against the portable ones, the repacked layout, fp8, the tokenizer, the sampler, RoPE and
+// TurboQuant.
 
-use crate::gguf::Tensor;
+use crate::gguf::{Gguf, Kv, KvVal, Tensor};
 use crate::matvec::{act_kind, dot_row, matvec, Act, QAct};
 use crate::ops::{self, kvq};
+use crate::pretok::Pre;
 use crate::quant::*;
 use crate::repack;
 use crate::sampler::{top_k_select, Sampler};
@@ -214,6 +216,59 @@ fn test_matmul(rng: &mut Rng, fails: &mut i32) {
     }
 }
 
+fn test_tokenizer(fails: &mut i32) {
+    // expected pieces: worked out by hand from the regexes in pretok.rs
+    let cases: [(Pre, &str, &[&str]); 9] = [
+        (Pre::Llama3, "I'LL pay  $1234.5!\n\nok ", &["I", "'LL", " pay", " ", " $", "123", "4", ".", "5", "!\n\n", "ok", " "]),
+        (Pre::Qwen2, "x=12 \n  y", &["x", "=", "1", "2", " \n", " ", " y"]),
+        // the vowel signs of "سَلام" are marks, not letters: they start a new piece unless marks count as letters
+        (Pre::Qwen2, "سَلام", &["س", "\u{64e}لام"]),
+        (Pre::Qwen35, "سَلام", &["سَلام"]),
+        (Pre::Tekken, "XMLHttpRequest ÉCOLE", &["XMLHttp", "Request", " É", "COLE"]),
+        (Pre::Gpt2, "I'm I'M 1234\n\n x", &["I", "'m", " I", "'", "M", " 1234", "\n\n", " x"]),
+        (Pre::Gpt2Digits, "a 12  b", &["a", " ", "1", "2", " ", " b"]),
+        (Pre::Lines, "a b\n\n c", &["a b", "\n\n", " c"]),
+        (Pre::Llama3, "", &[]),
+    ];
+    let bad = cases.iter().filter(|(pre, text, want)| {
+        let mut got = Vec::new();
+        pre.split(text, |p| got.push(p.to_string()));
+        got != *want
+    });
+    report("pre-tokenizers", bad.clone().count() == 0, format!("{} of {} differ", bad.count(), cases.len()), fails);
+
+    // small vocabularies where the longest match ("abc" + "d") is not what the merges give ("ab" + "cd")
+    let vocab = |model: &str, tokens: &[&str], types: &[i32], more: Kv| {
+        let kv = |key: &str, val| Kv { key: format!("tokenizer.ggml.{key}"), val };
+        let kvs = vec![
+            kv("model", KvVal::Str(model.into())),
+            kv("pre", KvVal::Str("qwen2".into())),
+            kv("tokens", KvVal::StrArr(tokens.iter().map(|t| t.as_bytes().to_vec()).collect())),
+            kv("token_type", KvVal::IntArr(types.to_vec())),
+            more,
+        ];
+        Tokenizer::load(&Gguf { version: 3, alignment: 32, kvs, tensors: Vec::new() })
+    };
+    // Ġ is the byte-level space; <s> is a control token, <t> a user-defined one
+    let tokens = ["a", "b", "c", "d", "Ġ", "ab", "cd", "abc", "Ġab", "<", "s", ">", "<s>", "<t>"];
+    let types = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 4];
+    let merges = ["c d", "a b", "ab c", "Ġ ab", "< s", "<s >"].iter().map(|m| m.as_bytes().to_vec()).collect();
+    let merges = Kv { key: "tokenizer.ggml.merges".into(), val: KvVal::StrArr(merges) };
+    let got = vocab("gpt2", &tokens, &types, merges).map(|t| t.encode("abcd abc<s><t>d", false));
+    // " abc": "ab c" comes before "Ġ ab" in the list, so it ends as "Ġ" + "abc"
+    let ok = got == Ok(vec![5, 6, 4, 7, 9, 10, 11, 13, 3]);
+    report("tokenizer BPE", ok, format!("{got:?}"), fails);
+
+    let tokens = ["a", "b", "c", "d", "▁", "ab", "cd", "abc", "▁ab", "<0xC3>", "<0xA9>", "  ", "<", "s", ">", "<s", "<s>"];
+    let types = [1, 1, 1, 1, 1, 1, 1, 1, 1, 6, 6, 4, 1, 1, 1, 1, 3];
+    let scores = vec![-10., -11., -12., -13., -14., -2., -1., -3., -4., 0., 0., 0., -15., -16., -17., -5., 0.];
+    let scores = Kv { key: "tokenizer.ggml.scores".into(), val: KvVal::FloatArr(scores) };
+    let got = vocab("llama", &tokens, &types, scores).map(|t| t.encode("abcd abcé  d<s>", false));
+    // the typed "<s>" stays text: "<s" + ">", not the control token
+    let ok = got == Ok(vec![5, 6, 4, 7, 9, 10, 11, 3, 15, 14]);
+    report("tokenizer SPM", ok, format!("{got:?}"), fails);
+}
+
 fn test_sampler(fails: &mut i32) {
     let n = 200_000;
     let tk = Tokenizer::empty();
@@ -355,6 +410,7 @@ pub fn cmd_selftest() -> i32 {
     test_kernels(&mut rng, &mut fails);
     test_repack(&mut rng, &mut fails);
     test_matmul(&mut rng, &mut fails);
+    test_tokenizer(&mut fails);
     test_sampler(&mut fails);
     test_rope(&mut rng, &mut fails);
     test_kvq(&mut rng, &mut fails);

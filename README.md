@@ -30,7 +30,7 @@ fastgguf selftest
 | Gemma 2/3/3n/4, Qwen2/3, Qwen3 MoE, Llama/Mistral forward pass | done |
 | Qwen2 MoE (`qwen2moe`: Qwen1.5-MoE-A2.7B, Qwen2-57B-A14B) — shared expert with a sigmoid gate | done — new, not in the C version |
 | Experimental Qwen4 (`qwen4exp`, llama.cpp's preview format): hyper-connections, Gated DeltaNet, sparse attention (QSA), n-gram per-layer embeddings (incl. an FP8 `F8_E4M3` table), MoE + shared expert | done — new, CPU only, see below |
-| Tokenizer (SPM + BPE), chat templates, sampler, terminal chat | done |
+| Tokenizer (SPM by score, BPE by merges, with the pre-tokenizers of Llama 3, Qwen, Mistral (Tekken), GPT-2 and Gemma 4), chat templates, sampler, terminal chat | done |
 | TurboQuant KV cache (`FASTGGUF_KV=turbo…`) | done |
 | Batched prompt reading: int8 GEMM for Q4_K/Q6_K/Q4_0/Q4_1/Q5_0/Q5_1 (+ Q8_0 with VNNI), tiles for the rest | done |
 | `serve`: web UI, `/v1/chat/completions` (stream + non-stream), `/v1/models`, up to 4 models, parallel / chain / loop modes, prompt-cache reuse, `FASTGGUF_API_KEY` | done |
@@ -46,6 +46,14 @@ On `gemma-3-1b-it.Q2_K.gguf`, against the C release, on an Intel i5-1135G7 with 
 - `inspect` / `dump` print exactly the same text, and the GPU offload report is the same
   (131 tensors, 554 MB);
 - with AVX the results differ only in float rounding.
+
+That comparison was made when the tokenizer still took the longest matching token. It now merges like
+the original tokenizers do, so a prompt can become other tokens than before, and the reply can change.
+The token ids were compared with llama.cpp on 30,000 texts per vocabulary (random mixes of scripts,
+marks, digits, spaces, newlines and code, plus this source tree): Llama 3.2, Qwen3, Qwen3.5, Gemma 4,
+Llama SPM, GPT-2 and StarCoder are identical, and so are the Tekken and SmolLM splits (tested on Qwen2's
+vocabulary). Gemma 3 differs only where the text contains `</s>`: it is an HTML tag in that vocabulary,
+but llama.cpp treats it as a control token. Without a model file, `selftest` checks small cases.
 
 Qwen2 MoE is not in the C version, so it was checked against llama.cpp instead, on a small
 `qwen2moe` model with random weights (3 layers, 16 experts, 4 used + the shared expert): in F32 the
@@ -119,8 +127,8 @@ And with `Llama-3.2-1B-Instruct` Q4_0 (Docker's `ai/llama3.2:1B-Q4_0`), portable
 | fastgguf (91 tokens) | 94–107 / 25.2–26.5 | 21–27 / 9.5–10.3 |
 
 Generation is ~10% slower than llama.cpp on 4 threads and ~5% slower on one; prompt reading is only
-about a quarter of its speed. (The prompt is the same text; fastgguf takes the longest matching token
-instead of applying the BPE merges, so the count can differ slightly.)
+about a quarter of its speed. (The prompt is the same text. The counts differ because these runs were
+made when fastgguf still took the longest matching token; it now applies the BPE merges.)
 
 Much of the gap on Qwen3 and Llama is **AMX**: this CPU has it, llama.cpp uses it and fastgguf has no
 AMX kernels. The same llama.cpp built with `-mno-amx-tile -mno-amx-int8`, 4 threads, three
@@ -218,7 +226,9 @@ src/json.rs       JSON reader / string escaping
 src/model.rs      model loading and forward pass (incl. MoE)
 src/qwen4exp.rs   experimental Qwen4: hyper-connections, Gated DeltaNet, QSA, n-gram embeddings
 src/ops.rs        RMSNorm, RoPE, softmax, TurboQuant
-src/tokenizer.rs  tokenizer + chat templates
+src/tokenizer.rs  tokenizer (SPM, BPE) + chat templates
+src/pretok.rs     how BPE splits the text before merging, per model family
+src/unicode.rs    Unicode letters and marks (generated tables)
 src/sampler.rs    temperature / top-k / top-p / repeat penalty
-src/selftest.rs   kernel, fp16 / fp8 and sampler tests
+src/selftest.rs   kernel, fp16 / fp8, tokenizer and sampler tests
 ```
