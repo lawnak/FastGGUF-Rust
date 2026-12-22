@@ -19,6 +19,7 @@ mod json;
 mod matvec;
 mod model;
 mod ops;
+mod pretok;
 mod quant;
 mod qwen4exp;
 mod repack;
@@ -27,6 +28,7 @@ mod selftest;
 mod server;
 mod simd;
 mod tokenizer;
+mod unicode;
 
 use sampler::Sampler;
 use std::ffi::OsString;

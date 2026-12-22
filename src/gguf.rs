@@ -11,6 +11,7 @@ pub enum KvVal {
     Num(f64),
     IntArr(Vec<i32>),
     U64Arr(Vec<u64>),     // 64-bit integer arrays, exact (qwen4exp's 45-bit PLE hash multipliers)
+    FloatArr(Vec<f32>),   // f32 arrays (the scores of an SPM vocabulary)
     StrArr(Vec<Vec<u8>>), // raw bytes: tokenizer tokens are not always valid UTF-8
 }
 
@@ -146,6 +147,13 @@ impl Gguf {
                                 v.push(r.u64()?);
                             }
                             KvVal::U64Arr(v)
+                        }
+                        6 => {
+                            let mut v = Vec::with_capacity(n.min(1 << 22));
+                            for _ in 0..n {
+                                v.push(r.scalar(et)? as f32);
+                            }
+                            KvVal::FloatArr(v)
                         }
                         _ => {
                             // array of another type: skip it
